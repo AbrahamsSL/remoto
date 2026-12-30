@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:remoto/core/settings.dart';
 import 'package:remoto/core/signaling.dart';
 import 'package:remoto/host/host_service.dart';
+import 'package:remoto/host/host_session.dart';
 import 'package:remoto_protocol/pairing.dart';
 import 'package:remoto_server/server.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -193,6 +194,24 @@ void main() {
       await until(() => host.pending == null);
       expect(host.status, HostStatus.off);
       expect((await p.next())['k'], 'end');
+    },
+  );
+
+  test(
+    'tras un corte, el mismo celular reemplaza su sesión; otro no',
+    () async {
+      await settings.setUnattended(true);
+      final ws = await Signaling.connect(url);
+      addTearDown(ws.close);
+      HostSession session(String viewer) =>
+          HostSession(service: host, signaling: ws, sid: 's')
+            ..viewerKey = viewer;
+      final old = session('a')..connected = true;
+      host.activate(old);
+      expect(await host.authorize(session('b')), isFalse);
+      expect(old.connected, isTrue);
+      expect(await host.authorize(session('a')), isTrue);
+      expect(old.connected, isFalse);
     },
   );
 

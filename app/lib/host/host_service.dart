@@ -178,7 +178,8 @@ class HostService extends ChangeNotifier {
     if (pending != null) return false;
     final active = _active;
     if (active != null) {
-      if (active.connected) return false;
+      // Quien vuelve tras un corte reemplaza su propia sesión anterior.
+      if (active.connected && !session.sameDevice(active)) return false;
       await active.close();
     }
     return settings.unattended || await ask(session);

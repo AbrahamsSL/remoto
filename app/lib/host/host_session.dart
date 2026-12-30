@@ -37,16 +37,19 @@ class HostSession {
   String viewerName = '';
   bool connected = false;
 
-  /// Ya demostró quién es, con su llave ([_viewerKey]) o con la clave.
+  /// Ya demostró quién es, con su llave ([viewerKey]) o con la clave.
   bool verified = false;
-  String? _viewerKey;
+  String? viewerKey;
 
   bool get stillAllowed {
-    final key = _viewerKey;
+    final key = viewerKey;
     return key != null
         ? service.settings.isPaired(key)
         : service.settings.allowAccessKey;
   }
+
+  bool sameDevice(HostSession other) =>
+      viewerKey != null && viewerKey == other.viewerKey;
 
   bool _answered = false;
   bool _committed = false;
@@ -163,7 +166,7 @@ class HostSession {
         _fail(_errorCodes[r.error]!);
         return null;
       }
-      _viewerKey = key;
+      viewerKey = key;
       final name = settings.deviceName;
       return (sdp) async => {
         'name': name,

@@ -48,9 +48,24 @@ class ViewerSession extends ChangeNotifier {
 
   String get deviceId => device.id;
 
+  /// Una conexión nueva hacia el mismo equipo.
+  ViewerSession again() => ViewerSession(
+    serverUrl: serverUrl,
+    device: device,
+    signer: signer,
+    myName: myName,
+  );
+
   final renderer = RTCVideoRenderer();
   ViewerPhase phase = ViewerPhase.connecting;
   String? error;
+
+  /// Si terminó por la red o porque el otro equipo aún no vuelve, y no porque
+  /// alguien lo decidiera: tiene sentido volver a intentar.
+  bool retryable = false;
+
+  /// Si llegó a conectar.
+  bool wasConnected = false;
   RemoteInfo? info;
 
   /// Se llama al recibir el portapapeles del otro equipo.
@@ -117,14 +132,14 @@ class ViewerSession extends ChangeNotifier {
       if (_disposed) return s.close();
       _signaling = s;
       _timeout = Timer(const Duration(seconds: 30), () {
-        _end('El otro equipo no respondió a tiempo.');
+        _end('El otro equipo no respondió a tiempo.', retry: true);
       });
       s.send({'t': 'join', 'id': deviceId});
       await for (final m in s.messages) {
         await _onMessage(m);
       }
       if (phase != ViewerPhase.connected) {
-        _end('Se perdió la conexión con el servidor.');
+        _end('Se perdió la conexión con el servidor.', retry: true);
       }
     } catch (e) {
       debugPrint('Error al conectar: $e');
@@ -132,6 +147,7 @@ class ViewerSession extends ChangeNotifier {
         _signaling == null
             ? 'No se pudo llegar al servidor $serverUrl.'
             : 'No se pudo establecer la conexión.',
+        retry: _signaling == null,
       );
     }
   }
@@ -142,7 +158,10 @@ class ViewerSession extends ChangeNotifier {
       case 'joined':
         _sid = m['sid'] as String;
       case 'error':
-        _end(errors[m['code']] ?? 'El servidor rechazó la conexión.');
+        _end(
+          errors[m['code']] ?? 'El servidor rechazó la conexión.',
+          retry: m['code'] == 'offline',
+        );
       case 'end':
         if (phase != ViewerPhase.connected) {
           _end('El otro equipo cerró la conexión.');
@@ -265,7 +284,11 @@ class ViewerSession extends ChangeNotifier {
     };
     channel.onDataChannelState = (s) {
       if (s == RTCDataChannelState.RTCDataChannelClosed) {
-        _end('El otro equipo cerró la conexión.');
+        // Tras un corte, el otro equipo cierra por su cuenta.
+        _end(
+          'El otro equipo cerró la conexión.',
+          retry: _dropTimer?.isActive ?? false,
+        );
       }
     };
     await pc.addTransceiver(
@@ -288,13 +311,14 @@ class ViewerSession extends ChangeNotifier {
         _timeout?.cancel();
         if (phase == ViewerPhase.ended) return;
         phase = ViewerPhase.connected;
+        wasConnected = true;
         notifyListeners();
       case RTCPeerConnectionState.RTCPeerConnectionStateDisconnected:
         _dropTimer = Timer(const Duration(seconds: 10), () {
-          _end('Se perdió la conexión.');
+          _end('Se perdió la conexión.', retry: true);
         });
       case RTCPeerConnectionState.RTCPeerConnectionStateFailed:
-        _end('Se perdió la conexión.');
+        _end('Se perdió la conexión.', retry: true);
       default:
     }
   }
@@ -322,10 +346,11 @@ class ViewerSession extends ChangeNotifier {
     return true;
   }
 
-  void _end(String message) {
+  void _end(String message, {bool retry = false}) {
     if (phase == ViewerPhase.ended || _disposed) return;
     phase = ViewerPhase.ended;
     error = message;
+    retryable = retry;
     notifyListeners();
     unawaited(_cleanup());
   }

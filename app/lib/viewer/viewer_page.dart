@@ -8,7 +8,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../core/keys.dart';
 import '../core/settings.dart';
+import 'keep_awake.dart';
 import 'key_translator.dart';
+import 'reconnect.dart';
 import 'text_diff.dart';
 import 'touch_controller.dart';
 import 'viewer_session.dart';
@@ -19,11 +21,15 @@ class ViewerPage extends StatefulWidget {
     required this.settings,
     required this.session,
     required this.remember,
+    this.attempt = 0,
   });
 
   final Settings settings;
   final ViewerSession session;
   final bool remember;
+
+  /// Reintentos automáticos seguidos hasta llegar aquí.
+  final int attempt;
 
   @override
   State<ViewerPage> createState() => _ViewerPageState();
@@ -62,6 +68,9 @@ class _ViewerPageState extends State<ViewerPage>
   bool _barVisible = true, _keysVisible = false, _usingTouch = false;
   bool _saved = false;
 
+  bool _awake = false, _reconnecting = false, _retryOnResume = false;
+  Timer? _retryTimer;
+
   Offset? _pendingMove;
   Timer? _moveTimer;
   int _mouseButtons = 0;
@@ -74,6 +83,7 @@ class _ViewerPageState extends State<ViewerPage>
       ..addListener(_onSession)
       ..onClipboard = _onClipboard;
     _session.renderer.addListener(_refresh);
+    _keepAwake(true);
     _focus.addListener(() {
       if (!_focus.hasFocus) _keys.releaseAll();
     });
@@ -83,6 +93,8 @@ class _ViewerPageState extends State<ViewerPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _moveTimer?.cancel();
+    _retryTimer?.cancel();
+    _keepAwake(false);
     _touch.cancel();
     _keys.releaseAll();
     _session
@@ -100,7 +112,38 @@ class _ViewerPageState extends State<ViewerPage>
     if (state != AppLifecycleState.resumed) {
       _touch.cancel();
       _keys.releaseAll();
+    } else if (_retryOnResume) {
+      _retryOnResume = false;
+      _retry(attempt: _nextAttempt);
     }
+  }
+
+  void _keepAwake(bool on) {
+    if (on == _awake) return;
+    _awake = on;
+    on ? KeepAwake.acquire() : KeepAwake.release();
+  }
+
+  int get _nextAttempt => _session.wasConnected ? 1 : widget.attempt + 1;
+
+  /// Tras un corte, vuelve a intentar solo; una primera conexión que falla, no.
+  void _onEnded() {
+    if (_reconnecting) return;
+    final dropped = _session.wasConnected || widget.attempt > 0;
+    final delay = dropped && _session.retryable
+        ? reconnectDelay(_nextAttempt - 1)
+        : null;
+    if (delay == null) return _keepAwake(false);
+    _reconnecting = true;
+    _retryTimer = Timer(delay, () {
+      // En segundo plano el teléfono corta la red: se espera a que vuelva.
+      final state = WidgetsBinding.instance.lifecycleState;
+      if (_isMobile && state != null && state != AppLifecycleState.resumed) {
+        _retryOnResume = true;
+      } else {
+        _retry(attempt: _nextAttempt);
+      }
+    });
   }
 
   void _refresh() {
@@ -121,6 +164,7 @@ class _ViewerPageState extends State<ViewerPage>
         ),
       );
     }
+    if (_session.phase == ViewerPhase.ended) _onEnded();
     _refresh();
   }
 
@@ -497,12 +541,14 @@ class _ViewerPageState extends State<ViewerPage>
   );
 
   Widget _progress(BuildContext context) {
-    final failed = _session.phase == ViewerPhase.ended;
+    final failed = _session.phase == ViewerPhase.ended && !_reconnecting;
     final text = switch (_session.phase) {
+      ViewerPhase.ended when _reconnecting =>
+        'Se perdió la conexión. Reconectando…',
       ViewerPhase.ended => _session.error ?? 'Conexión terminada.',
       ViewerPhase.waiting =>
         'Identidad comprobada. Falta que acepten en el otro equipo.',
-      _ => 'Conectando…',
+      _ => widget.attempt > 0 ? 'Reconectando…' : 'Conectando…',
     };
     return Center(
       child: ConstrainedBox(
@@ -539,21 +585,23 @@ class _ViewerPageState extends State<ViewerPage>
     );
   }
 
-  void _retry() => Navigator.pushReplacement(
-    context,
-    MaterialPageRoute<void>(
-      builder: (_) => ViewerPage(
-        settings: _settings,
-        remember: widget.remember,
-        session: ViewerSession(
-          serverUrl: _session.serverUrl,
-          device: _session.device,
-          signer: _session.signer,
-          myName: _session.myName,
+  /// Cambia esta página por otra con una conexión nueva, aunque haya un menú
+  /// abierto encima.
+  void _retry({int attempt = 0}) {
+    final route = ModalRoute.of(context);
+    if (!mounted || route == null) return;
+    Navigator.of(context).replace<void>(
+      oldRoute: route,
+      newRoute: MaterialPageRoute<void>(
+        builder: (_) => ViewerPage(
+          settings: _settings,
+          remember: widget.remember,
+          attempt: attempt,
+          session: _session.again(),
         ),
       ),
-    ),
-  );
+    );
+  }
 
   List<Widget> _actions() {
     final info = _session.info;
