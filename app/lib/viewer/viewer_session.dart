@@ -10,6 +10,7 @@ import 'package:remoto_protocol/remoto_protocol.dart';
 import '../core/audio_check.dart';
 import '../core/settings.dart';
 import '../core/signaling.dart';
+import '../core/video_quality.dart';
 
 enum ViewerPhase { connecting, waiting, connected, ended }
 
@@ -38,7 +39,8 @@ class ViewerSession extends ChangeNotifier {
     required this.device,
     required this.signer,
     required this.myName,
-  }) {
+    VideoQuality initialQuality = VideoQuality.auto,
+  }) : _quality = initialQuality {
     unawaited(_run());
   }
 
@@ -54,11 +56,20 @@ class ViewerSession extends ChangeNotifier {
     device: device,
     signer: signer,
     myName: myName,
+    initialQuality: _quality,
   );
 
   final renderer = RTCVideoRenderer();
   ViewerPhase phase = ViewerPhase.connecting;
   String? error;
+
+  VideoQuality _quality;
+  VideoQuality get quality => _quality;
+
+  ConnectionStats? stats;
+  Timer? _statsTimer;
+  int? _lastStatsBytes;
+  int? _lastStatsMs;
 
   /// Si terminó por la red o porque el otro equipo aún no vuelve, y no porque
   /// alguien lo decidiera: tiene sentido volver a intentar.
@@ -283,6 +294,9 @@ class ViewerSession extends ChangeNotifier {
       if (!m.isBinary) _onControl(jsonDecode(m.text) as Json);
     };
     channel.onDataChannelState = (s) {
+      if (s == RTCDataChannelState.RTCDataChannelOpen) {
+        send({'t': 'quality', 'mode': _quality.code});
+      }
       if (s == RTCDataChannelState.RTCDataChannelClosed) {
         // Tras un corte, el otro equipo cierra por su cuenta.
         _end(
@@ -312,6 +326,7 @@ class ViewerSession extends ChangeNotifier {
         if (phase == ViewerPhase.ended) return;
         phase = ViewerPhase.connected;
         wasConnected = true;
+        _startStats();
         notifyListeners();
       case RTCPeerConnectionState.RTCPeerConnectionStateDisconnected:
         _dropTimer = Timer(const Duration(seconds: 10), () {
@@ -330,6 +345,42 @@ class ViewerSession extends ChangeNotifier {
         notifyListeners();
       case 'clip' when m['s'] is String:
         onClipboard?.call(m['s'] as String);
+    }
+  }
+
+  void setQuality(VideoQuality next) {
+    if (_quality == next) return;
+    _quality = next;
+    send({'t': 'quality', 'mode': next.code});
+    notifyListeners();
+  }
+
+  void _startStats() {
+    _statsTimer?.cancel();
+    _statsTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => unawaited(_pollStats()),
+    );
+  }
+
+  Future<void> _pollStats() async {
+    final pc = _pc;
+    if (pc == null || phase != ViewerPhase.connected || _disposed) return;
+    try {
+      final reports = await pc.getStats();
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final next = parseConnectionStats(
+        reports,
+        previousBytes: _lastStatsBytes,
+        previousTimestampMs: _lastStatsMs,
+        nowMs: nowMs,
+      );
+      _lastStatsBytes = next.bytesReceived;
+      _lastStatsMs = nowMs;
+      stats = next;
+      notifyListeners();
+    } catch (_) {
+      // Ignorar errores transitorios al cerrar el enlace.
     }
   }
 
@@ -358,6 +409,7 @@ class ViewerSession extends ChangeNotifier {
   Future<void> _cleanup() async {
     _timeout?.cancel();
     _dropTimer?.cancel();
+    _statsTimer?.cancel();
     final sid = _sid;
     if (sid != null) _signaling?.end(sid);
     _signaling?.close();

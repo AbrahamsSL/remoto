@@ -9,6 +9,7 @@ import 'package:remoto_protocol/remoto_protocol.dart';
 
 import '../core/settings.dart';
 import '../core/signaling.dart';
+import '../core/video_quality.dart';
 import 'capture.dart';
 import 'host_service.dart';
 import 'input_receiver.dart';
@@ -63,6 +64,7 @@ class HostSession {
   final _candidates = <RTCIceCandidate>[];
   bool _remoteSet = false;
   String _monitor = '';
+  VideoQuality _quality = VideoQuality.auto;
 
   void start() {
     _timeout = Timer(const Duration(seconds: 30), close);
@@ -265,16 +267,19 @@ class HostSession {
     });
   }
 
-  /// En un escritorio importa más leer el texto que la fluidez.
+  /// Ajusta bitrate, cuadros por segundo y escala según el modo elegido.
   Future<void> _tuneQuality() async {
     try {
-      final p = _sender!.parameters;
-      p.degradationPreference = RTCDegradationPreference.MAINTAIN_RESOLUTION;
+      final sender = _sender;
+      if (sender == null) return;
+      final p = sender.parameters;
+      p.degradationPreference = _quality.degradationPreference;
       for (final e in p.encodings ?? <RTCRtpEncoding>[]) {
-        e.maxBitrate = 10 * 1000 * 1000;
-        e.maxFramerate = 30;
+        e.maxBitrate = _quality.maxBitrate;
+        e.maxFramerate = _quality.maxFramerate;
+        e.scaleResolutionDownBy = _quality.scaleResolutionDownBy;
       }
-      await _sender!.setParameters(p);
+      await sender.setParameters(p);
     } catch (e) {
       debugPrint('No se pudo ajustar la calidad: $e');
     }
@@ -343,6 +348,9 @@ class HostSession {
     switch (m['t']) {
       case 'monitor':
         unawaited(_switchMonitor(m['id']));
+      case 'quality':
+        _quality = VideoQuality.fromCode(m['mode'] as String?);
+        unawaited(_tuneQuality());
       case 'clip':
         final s = m['s'];
         if (s is String) Clipboard.setData(ClipboardData(text: s)).ignore();
