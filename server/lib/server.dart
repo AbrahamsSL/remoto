@@ -12,9 +12,18 @@ import 'package:remoto_protocol/remoto_protocol.dart';
 const _maxMessage = 64 * 1024;
 const _maxSessionsPerHost = 5;
 
+/// La configuración no permite arrancar. El mensaje es para quien lo instala.
+class ServerStartException implements Exception {
+  const ServerStartException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
 class ServerConfig {
   const ServerConfig({
     this.port = 8080,
+    this.listenAddress,
     this.webRoot,
     this.trustProxy = false,
     this.stunUrls = const ['stun:stun.l.google.com:19302'],
@@ -35,7 +44,14 @@ class ServerConfig {
     if (turn.isNotEmpty && secret.isEmpty) {
       throw ArgumentError('TURN_URLS necesita TURN_SECRET');
     }
+    final address = (env['LISTEN_ADDRESS'] ?? '').trim();
+    if (address.isNotEmpty && InternetAddress.tryParse(address) == null) {
+      throw ServerStartException(
+        'LISTEN_ADDRESS debe ser una dirección IP y no "$address".',
+      );
+    }
     return ServerConfig(
+      listenAddress: address.isEmpty ? null : address,
       port: int.parse(env['PORT'] ?? '8080'),
       webRoot: env['WEB_ROOT'],
       trustProxy: env['TRUST_PROXY'] == '1',
@@ -46,6 +62,9 @@ class ServerConfig {
   }
 
   final int port;
+
+  /// IP donde escuchar. `null` es en todas las interfaces, con IPv4.
+  final String? listenAddress;
   final String? webRoot;
 
   /// Usar X-Forwarded-For. Solo si hay un proxy propio delante.
@@ -119,15 +138,30 @@ class RemotoServer {
   late final Timer _sweeper;
 
   int get port => _http.port;
+  InternetAddress get address => _http.address;
 
-  static Future<RemotoServer> start(
-    ServerConfig config, {
-    InternetAddress? address,
-  }) async {
-    final http = await HttpServer.bind(
-      address ?? InternetAddress.anyIPv4,
-      config.port,
-    );
+  static Future<RemotoServer> start(ServerConfig config) async {
+    final address = config.listenAddress;
+    final HttpServer http;
+    try {
+      http = await HttpServer.bind(
+        address ?? InternetAddress.anyIPv4,
+        config.port,
+      );
+    } on SocketException catch (e) {
+      // EADDRNOTAVAIL en Linux, macOS y Windows.
+      if (address != null &&
+          const {99, 49, 10049}.contains(e.osError?.errorCode)) {
+        throw ServerStartException(
+          'Este equipo no tiene la dirección $address (LISTEN_ADDRESS). Si es '
+          'de una VPN como Tailscale, revisa que esté conectada.',
+        );
+      }
+      throw ServerStartException(
+        'No se pudo escuchar en ${address ?? 'el equipo'}, puerto '
+        '${config.port}: ${e.osError?.message ?? e.message}',
+      );
+    }
     final server = RemotoServer._(config, http);
     server._sweeper = Timer.periodic(
       const Duration(minutes: 1),

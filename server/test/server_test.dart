@@ -6,6 +6,8 @@ import 'package:remoto_protocol/remoto_protocol.dart';
 import 'package:remoto_server/server.dart';
 import 'package:test/test.dart';
 
+const _local = '127.0.0.1';
+
 class Client {
   Client(this.ws) {
     ws.listen(
@@ -33,8 +35,10 @@ class Client {
 
 void main() {
   late RemotoServer server;
-  Future<void> start([ServerConfig c = const ServerConfig(port: 0)]) async {
-    server = await RemotoServer.start(c, address: InternetAddress.loopbackIPv4);
+  Future<void> start([
+    ServerConfig c = const ServerConfig(listenAddress: _local, port: 0),
+  ]) async {
+    server = await RemotoServer.start(c);
     addTearDown(server.stop);
   }
 
@@ -111,7 +115,9 @@ void main() {
   });
 
   test('limita los intentos por IP', () async {
-    await start(const ServerConfig(port: 0, joinsPerMinute: 3));
+    await start(
+      const ServerConfig(listenAddress: _local, port: 0, joinsPerMinute: 3),
+    );
     final v = await Client.open(server.port);
     final codes = [];
     for (var i = 0; i < 4; i++) {
@@ -138,7 +144,9 @@ void main() {
     File('${dir.path}/secreto').writeAsStringSync('no');
     Directory('${dir.path}/web').createSync();
     File('${dir.path}/web/index.html').writeAsStringSync('hola');
-    await start(ServerConfig(port: 0, webRoot: '${dir.path}/web'));
+    await start(
+      ServerConfig(listenAddress: _local, port: 0, webRoot: '${dir.path}/web'),
+    );
     final http = HttpClient();
     addTearDown(http.close);
     Future<(int, String)> get(String path) async {
@@ -165,5 +173,66 @@ void main() {
       () => ServerConfig.fromEnv({'TURN_URLS': 'turn:x'}),
       throwsArgumentError,
     );
+  });
+
+  group('LISTEN_ADDRESS', () {
+    Matcher fails(String text) => throwsA(
+      isA<ServerStartException>().having(
+        (e) => e.message,
+        'message',
+        contains(text),
+      ),
+    );
+    ServerConfig env(String? address) =>
+        ServerConfig.fromEnv({'PORT': '0', 'LISTEN_ADDRESS': ?address});
+
+    test('sin ella, o vacía, escucha en todas como antes', () async {
+      for (final a in [null, '', ' ']) {
+        await start(env(a));
+        expect(server.address, InternetAddress.anyIPv4);
+      }
+    });
+
+    test('escucha solo en la dirección elegida', () async {
+      await start(env('127.0.0.1'));
+      expect(server.address.address, '127.0.0.1');
+      await Client.open(server.port);
+      // Otra dirección del mismo equipo.
+      await expectLater(
+        Socket.connect('127.0.0.2', server.port),
+        throwsA(isA<SocketException>()),
+      );
+    }, testOn: 'linux');
+
+    test('acepta IPv6', () => expect(env('::1').listenAddress, '::1'));
+
+    test('si no es una IP, lo dice', () {
+      expect(() => env('mi-pc'), fails('debe ser una dirección IP'));
+    });
+
+    test('si el equipo aún no la tiene, lo dice', () async {
+      // Reservada para documentación: ningún equipo la usa.
+      await expectLater(start(env('203.0.113.7')), fails('203.0.113.7'));
+      await expectLater(start(env('203.0.113.7')), fails('esté conectada'));
+    });
+
+    test('puerto ocupado', () async {
+      await start(env('127.0.0.1'));
+      await expectLater(
+        start(ServerConfig(listenAddress: _local, port: server.port)),
+        fails('puerto ${server.port}'),
+      );
+    });
+
+    test('el programa termina con error y sin volcado', () async {
+      final r = await Process.run(
+        Platform.resolvedExecutable,
+        ['bin/server.dart'],
+        environment: {'PORT': '0', 'LISTEN_ADDRESS': '203.0.113.7'},
+      );
+      expect(r.exitCode, 1);
+      expect(r.stderr, contains('no tiene la dirección 203.0.113.7'));
+      expect(r.stderr, isNot(contains('#0')));
+    });
   });
 }

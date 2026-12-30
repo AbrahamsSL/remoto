@@ -2,7 +2,6 @@
 library;
 
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remoto/core/settings.dart';
@@ -81,8 +80,11 @@ void main() {
 
   setUp(() async {
     server = await RemotoServer.start(
-      const ServerConfig(port: 0, joinsPerMinute: 100),
-      address: InternetAddress.loopbackIPv4,
+      const ServerConfig(
+        listenAddress: '127.0.0.1',
+        port: 0,
+        joinsPerMinute: 100,
+      ),
     );
     url = 'ws://127.0.0.1:${server.port}/ws';
     SharedPreferences.setMockInitialValues({'server': url, 'hosting': true});
