@@ -23,6 +23,9 @@ class AndroidInjector extends Injector {
             'Accesibilidad. Sin eso, solo verán la pantalla.';
 
   @override
+  String get permissionAction => 'Abrir ajustes';
+
+  @override
   Future<void> openPermissionSettings() =>
       androidHost.invokeMethod<void>('openAccessibility');
 

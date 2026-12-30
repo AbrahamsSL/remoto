@@ -22,6 +22,12 @@ class FakeStore implements SecretStore {
     _check();
     data[key] = value;
   }
+
+  @override
+  Future<void> delete(String key) async {
+    _check();
+    data.remove(key);
+  }
 }
 
 void main() {
@@ -116,5 +122,46 @@ void main() {
     store.data['devices'] = '[{"id":"123456789","name":"PC","key":"ABC"}]';
     final d = (await load()).devices.single;
     expect((d.accessKey, d.hostKey, d.server), ('ABC', null, null));
+  });
+
+  group('permiso del escritorio', () {
+    test('se guarda como secreto y se borra al apagar el control', () async {
+      final s = await load();
+      await s.setHosting(true);
+      await s.writePortalToken('p1');
+      expect(store.data['portal_token'], 'p1');
+      final again = await load();
+      expect(again.hasPortalToken, isTrue);
+      expect(await again.readPortalToken(), 'p1');
+      await s.setHosting(false);
+      expect(store.data, isNot(contains('portal_token')));
+      expect(await s.readPortalToken(), isNull);
+    });
+
+    test('si no se puede borrar, no se vuelve a usar', () async {
+      final s = await load();
+      await s.setHosting(true);
+      await s.writePortalToken('p1');
+      store.working = false;
+      await s.setHosting(false);
+      store.working = true;
+      final again = await load();
+      expect(await again.readPortalToken(), isNull);
+      await again.setHosting(false);
+      expect(store.data, isNot(contains('portal_token')), reason: 'reintenta');
+    });
+
+    test('no se guarda con el control apagado ni sin almacén seguro', () async {
+      final s = await load();
+      await s.writePortalToken('p1');
+      expect(store.data, isNot(contains('portal_token')));
+
+      SharedPreferences.setMockInitialValues({'hosting': true});
+      store = FakeStore()..working = false;
+      final plainStore = await load();
+      await plainStore.writePortalToken('p1');
+      expect(plainStore.hasPortalToken, isFalse);
+      expect(await plain(), isNot(contains('plain_portal_token')));
+    });
   });
 }

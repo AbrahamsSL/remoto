@@ -88,6 +88,12 @@ class ViewerSession extends ChangeNotifier {
     'capture':
         'El otro equipo no pudo mostrar su pantalla. Revisa allá el permiso de '
         'grabación de pantalla.',
+    'portal_denied':
+        'En el otro equipo no se autorizó compartir el escritorio, o nadie '
+        'respondió a su aviso.',
+    'portal_missing':
+        'El escritorio del otro equipo no permite controlarlo a distancia. '
+        'Revisa allá el aviso en Remoto.',
     'audio':
         'El otro equipo (Linux) no tiene un servicio de audio activo, y sin él '
         'no se puede compartir. Instala allá PipeWire o PulseAudio.',

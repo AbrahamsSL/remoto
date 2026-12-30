@@ -200,7 +200,11 @@ class Settings extends ChangeNotifier {
 
   Future<void> setServer(String v) => _set(_prefs.setString('server', v));
   Future<void> setDeviceName(String v) => _set(_prefs.setString('name', v));
-  Future<void> setHosting(bool v) => _set(_prefs.setBool('hosting', v));
+  Future<void> setHosting(bool v) async {
+    await _set(_prefs.setBool('hosting', v));
+    if (!v) await writePortalToken(null);
+  }
+
   Future<void> setAllowAccessKey(bool v) =>
       _set(_prefs.setBool('allow_key', v));
   Future<void> setUnattended(bool v) => _set(_prefs.setBool('unattended', v));
@@ -224,6 +228,45 @@ class Settings extends ChangeNotifier {
   Future<void> _saveDevices() => _set(
     _write('devices', jsonEncode([for (final d in devices) d.toJson()])),
   );
+
+  /// Hay un permiso del escritorio guardado (Linux con Wayland).
+  bool get hasPortalToken =>
+      secureStorageWorks && (_prefs.getBool('portal_token') ?? false);
+
+  Future<String?> readPortalToken() async {
+    if (!hasPortalToken) return null;
+    try {
+      return await _store.read('portal_token');
+    } catch (e) {
+      debugPrint('No se pudo leer el permiso del escritorio: $e');
+      return null;
+    }
+  }
+
+  /// `null` lo borra. Nunca queda fuera del almacén seguro: si no se puede
+  /// guardar ahí, el escritorio volverá a preguntar.
+  Future<void> writePortalToken(String? token) async {
+    // Apagar el control puede coincidir con el fin de una autorización.
+    final keep = token != null && hosting && secureStorageWorks;
+    try {
+      if (keep) {
+        await _store.write('portal_token', token);
+        await _prefs.setBool('portal_token', hosting);
+        if (hosting) return;
+      }
+    } catch (e) {
+      debugPrint('No se pudo guardar el permiso del escritorio: $e');
+    }
+    // La marca va primero: aunque el borrado falle, no se vuelve a usar.
+    if (!_prefs.containsKey('portal_token') && !keep) return;
+    await _prefs.setBool('portal_token', false);
+    try {
+      await _store.delete('portal_token');
+      await _prefs.remove('portal_token');
+    } catch (e) {
+      debugPrint('No se pudo borrar el permiso del escritorio: $e');
+    }
+  }
 
   bool isPaired(String publicKey) =>
       paired.any((d) => d.publicKey == publicKey);

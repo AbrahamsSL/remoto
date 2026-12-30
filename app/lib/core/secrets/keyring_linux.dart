@@ -19,6 +19,9 @@ class _LinuxKeyring implements SecretStore {
   @override
   Future<void> write(String key, String value) =>
       Isolate.run(() => _Secret().write(key, value));
+
+  @override
+  Future<void> delete(String key) => Isolate.run(() => _Secret().delete(key));
 }
 
 typedef _P = Pointer<Void>;
@@ -55,6 +58,11 @@ class _Secret {
           Pointer<_P>,
         )
       >('secret_password_storev_sync');
+  late final _clear = _lib
+      .lookupFunction<
+        Int32 Function(_P, _P, _P, Pointer<_P>),
+        int Function(_P, _P, _P, Pointer<_P>)
+      >('secret_password_clearv_sync');
   late final _freePassword = _lib
       .lookupFunction<
         Void Function(Pointer<Utf8>),
@@ -107,6 +115,17 @@ class _Secret {
     );
     _check(error);
     if (ok == 0) throw StateError('El llavero no guardó $key');
+  });
+
+  void delete(String key) => using((arena) {
+    final error = arena<_P>()..value = nullptr;
+    // Devuelve 0 si no existía, que aquí es lo mismo.
+    _withAttributes(
+      arena,
+      key,
+      (schema, attributes) => _clear(schema, attributes, nullptr, error),
+    );
+    _check(error);
   });
 
   T _withAttributes<T>(Arena arena, String key, T Function(_P, _P) body) {

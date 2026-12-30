@@ -33,7 +33,7 @@ final class _XRRMonitorInfo extends Struct {
 
 typedef _Display = Pointer<Void>;
 
-/// XTest sobre X11. Wayland no permite controlar el escritorio por esta vía.
+/// XTest sobre X11. Para Wayland está WaylandInjector.
 class LinuxInjector extends Injector {
   LinuxInjector() {
     try {
@@ -49,10 +49,6 @@ class LinuxInjector extends Injector {
 
   @override
   Future<String?> problem() async {
-    if (Platform.environment['XDG_SESSION_TYPE'] == 'wayland') {
-      return 'Este escritorio usa Wayland, que no permite controlarlo. '
-          'Cierra sesión y elige "Xorg" en la pantalla de ingreso.';
-    }
     if (_x == null) return 'No se encontró X11 con las extensiones XTest.';
     return null;
   }

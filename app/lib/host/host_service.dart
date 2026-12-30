@@ -41,7 +41,7 @@ class HostService extends ChangeNotifier {
   static bool get supported =>
       !kIsWeb && defaultTargetPlatform != TargetPlatform.iOS;
 
-  final Injector? injector = supported ? Injector.create() : null;
+  late final Injector? injector = supported ? Injector.create(settings) : null;
 
   HostStatus status = HostStatus.off;
   PendingRequest? pending;

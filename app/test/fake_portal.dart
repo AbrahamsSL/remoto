@@ -164,11 +164,56 @@ class FakePortal extends DBusObject {
     }
   }
 
+  /// Publica en el mismo bus lo que Remoto le pregunta a KDE.
+  Future<FakeKde> addKde(String version, int layout) async {
+    final kde = FakeKde._(version, layout);
+    for (final path in ['/KWin', '/Layouts']) {
+      await _bus.registerObject(_KdeObject(DBusObjectPath(path), kde));
+    }
+    await _bus.requestName('org.kde.KWin');
+    await _bus.requestName('org.kde.keyboard');
+    return kde.._bus = _bus;
+  }
+
   Future<void> stop() async {
     await _bus.close();
     await _server.close();
     await _dir.delete(recursive: true);
   }
+}
+
+class FakeKde {
+  FakeKde._(this.version, this.layout);
+  final String version;
+  int layout;
+  late DBusClient _bus;
+
+  Future<void> switchLayout(int l) {
+    layout = l;
+    return _bus.emitSignal(
+      path: DBusObjectPath('/Layouts'),
+      interface: 'org.kde.KeyboardLayouts',
+      name: 'layoutChanged',
+      values: [DBusUint32(l)],
+    );
+  }
+}
+
+class _KdeObject extends DBusObject {
+  _KdeObject(super.path, this.kde);
+  final FakeKde kde;
+
+  @override
+  Future<DBusMethodResponse> handleMethodCall(DBusMethodCall call) async =>
+      switch (call.name) {
+        'supportInformation' => DBusMethodSuccessResponse([
+          DBusString(
+            'KWin Support Information\nKWin version: ${kde.version}\n',
+          ),
+        ]),
+        'getLayout' => DBusMethodSuccessResponse([DBusUint32(kde.layout)]),
+        _ => DBusMethodErrorResponse.unknownMethod(),
+      };
 }
 
 class _Closable extends DBusObject {

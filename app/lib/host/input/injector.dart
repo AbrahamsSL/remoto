@@ -1,5 +1,8 @@
 import 'dart:ui';
 
+import '../../core/settings.dart';
+import '../capture.dart';
+
 import 'injector_stub.dart'
     if (dart.library.ffi) 'injector_native.dart'
     as impl;
@@ -7,13 +10,22 @@ import 'injector_stub.dart'
 /// Mueve el mouse y escribe en este equipo.
 abstract class Injector {
   /// El de esta plataforma, o `null` si no se puede controlar (iOS, web).
-  static Injector? create() => impl.createInjector();
+  static Injector? create(Settings settings) => impl.createInjector(settings);
 
   /// Por qué no se puede controlar ahora, en palabras para el usuario.
   Future<String?> problem();
 
-  /// Abre el ajuste del sistema que resuelve [problem], si existe.
+  /// Botón que resuelve [problem], si lo hay.
+  String? get permissionAction => null;
   Future<void> openPermissionSettings() async {}
+
+  /// El sistema va a preguntar en pantalla antes de compartir.
+  Future<bool> get willAsk async => false;
+
+  /// Prepara las pantallas para una conexión. Si termina [cancelled] mientras
+  /// el sistema pide permiso, retira la pregunta.
+  Future<ScreenShare> openScreens({required Future<void> cancelled}) =>
+      SystemShare.open();
 
   /// Elige la pantalla capturada, con el identificador que usa WebRTC.
   void selectMonitor(String? sourceId) {}

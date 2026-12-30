@@ -474,6 +474,12 @@ class _PermissionNoticeState extends State<_PermissionNotice> {
   }
 
   @override
+  void didUpdateWidget(_PermissionNotice old) {
+    super.didUpdateWidget(old);
+    unawaited(_check());
+  }
+
+  @override
   void dispose() {
     _lifecycle.dispose();
     super.dispose();
@@ -488,16 +494,16 @@ class _PermissionNoticeState extends State<_PermissionNotice> {
   Widget build(BuildContext context) {
     final p = _problem;
     if (p == null) return const SizedBox.shrink();
-    final platform = Theme.of(context).platform;
-    final hasSettings =
-        platform == TargetPlatform.macOS || platform == TargetPlatform.android;
+    final injector = widget.host.injector;
     return Padding(
       padding: const EdgeInsets.only(top: 8),
       child: _Notice(
         text: p,
-        action: hasSettings ? 'Abrir ajustes' : null,
-        onPressed: () =>
-            widget.host.injector?.openPermissionSettings().ignore(),
+        action: injector?.permissionAction,
+        onPressed: () async {
+          await injector?.openPermissionSettings();
+          await _check();
+        },
       ),
     );
   }

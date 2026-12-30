@@ -124,6 +124,9 @@ class MacInjector extends Injector {
 
   /// Pide el permiso, lo que además agrega la app a la lista de Ajustes.
   @override
+  String get permissionAction => 'Abrir ajustes';
+
+  @override
   Future<void> openPermissionSettings() async {
     final key = calloc<_Ref>()
       ..value = _lib.lookup<_Ref>('kAXTrustedCheckOptionPrompt').value;

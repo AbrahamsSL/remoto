@@ -53,11 +53,11 @@ class HostSession {
   RTCPeerConnection? _pc;
   RTCDataChannel? _channel;
   RTCRtpSender? _sender;
+  ScreenShare? _share;
   MediaStream? _stream;
   InputReceiver? _input;
   final _candidates = <RTCIceCandidate>[];
   bool _remoteSet = false;
-  List<Monitor> _monitors = const [];
   String _monitor = '';
 
   void start() {
@@ -88,7 +88,7 @@ class HostSession {
       }
     } catch (e, st) {
       debugPrint('Falló la conexión entrante: $e\n$st');
-      _fail(e is CaptureException ? 'capture' : 'error');
+      _fail(e is CaptureException ? e.code : 'error');
     }
   }
 
@@ -208,13 +208,18 @@ class HostSession {
     if (!service.activate(this)) return _fail('denied');
     _timeout = Timer(const Duration(seconds: 90), close);
 
-    _monitors = await listMonitors();
-    if (_monitors.isEmpty) {
+    final injector = service.injector!;
+    if (await injector.willAsk) signaling.signal(sid, {'k': 'wait'});
+    final share = await injector.openScreens(cancelled: closed);
+    if (_closed.isCompleted) return share.close();
+    _share = share;
+    share.ended?.then((_) => close()).ignore();
+    if (share.monitors.isEmpty) {
       throw const CaptureException('No se encontró ninguna pantalla.');
     }
-    _monitor = _monitors.first.id;
-    final stream = await captureMonitor(_monitor);
-    if (_closed.isCompleted) return stopCapture(stream);
+    _monitor = share.monitors.first.id;
+    final stream = await share.start(_monitor);
+    if (_closed.isCompleted) return share.stop(stream);
     _stream = stream;
 
     final pc = await createPeerConnection({
@@ -314,7 +319,7 @@ class HostSession {
     'os': defaultTargetPlatform.name,
     'problem': await service.injector?.problem(),
     'monitors': [
-      for (final m in _monitors) {'id': m.id, 'name': m.name},
+      for (final m in _share!.monitors) {'id': m.id, 'name': m.name},
     ],
     'monitor': _monitor,
   });
@@ -340,16 +345,18 @@ class HostSession {
   }
 
   Future<void> _switchMonitor(Object? id) async {
-    if (id == _monitor || !_monitors.any((m) => m.id == id)) return;
+    final share = _share;
+    if (share == null || id == _monitor) return;
+    if (!share.monitors.any((m) => m.id == id)) return;
     try {
-      final next = await captureMonitor(id as String);
-      if (_closed.isCompleted) return await stopCapture(next);
+      final next = await share.start(id as String);
+      if (_closed.isCompleted) return await share.stop(next);
       final old = _stream;
       await _sender?.replaceTrack(next.getVideoTracks().first);
       _stream = next;
       _monitor = id;
       service.injector?.selectMonitor(id);
-      if (old != null) await stopCapture(old);
+      if (old != null) await share.stop(old);
     } catch (e) {
       debugPrint('No se pudo cambiar de pantalla: $e');
     }
@@ -367,12 +374,14 @@ class HostSession {
     signaling.end(sid);
     try {
       final stream = _stream;
-      if (stream != null) await stopCapture(stream);
+      if (stream != null) await _share?.stop(stream);
       await _channel?.close();
       await _pc?.close();
       await _pc?.dispose();
     } catch (e) {
       debugPrint('Al cerrar la sesión: $e');
+    } finally {
+      await _share?.close();
     }
   }
 }
