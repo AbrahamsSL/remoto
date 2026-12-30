@@ -78,6 +78,10 @@ Windows mostrarán advertencias, e iOS exige una cuenta de desarrollador de Appl
 - Cada equipo tiene su propio par de llaves Ed25519. La privada nunca sale de él.
 - El QR lleva la llave pública del computador y un secreto temporal. El secreto
   no pasa por el servidor: el teléfono solo envía una prueba de que lo conoce.
+- El número de ambas pantallas sale de un valor al azar de cada equipo, y cada
+  uno fija el suyo antes de conocer el otro. Ni quien haya fotografiado el QR y
+  controle el servidor puede elegir un número que coincida: por eso hay que
+  compararlo antes de aceptar.
 - En cada conexión, ambos lados firman un desafío nuevo junto con la descripción
   de la conexión, que incluye la huella del cifrado. Un servidor comprometido no
   puede ver la pantalla, suplantar a un equipo ni repetir una conexión anterior.

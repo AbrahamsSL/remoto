@@ -49,6 +49,7 @@ class HostSession {
   }
 
   bool _answered = false;
+  bool _committed = false;
   Timer? _timeout, _dropTimer;
   RTCPeerConnection? _pc;
   RTCDataChannel? _channel;
@@ -68,8 +69,14 @@ class HostSession {
   Future<void> onSignal(Json m) async {
     try {
       switch (m['k']) {
-        case 'pair' when !_answered:
+        case 'commit' when !_answered:
           _answered = true;
+          final error = _challenge.acceptCommit(m, invite: service.invite);
+          if (error != null) return _fail(_errorCodes[error]!);
+          _committed = true;
+          signaling.signal(sid, {'k': 'reveal', 'nonce': _challenge.pairNonce});
+        case 'pair' when _committed:
+          _committed = false;
           await _onPair(m);
         case 'offer' when !_answered:
           _answered = true;
@@ -111,7 +118,7 @@ class HostSession {
   };
 
   Future<void> _onPair(Json m) async {
-    final r = await _challenge.verifyPair(m, invite: service.invite);
+    final r = await _challenge.verifyPair(m);
     final key = r.viewerKey;
     if (key == null) return _fail(_errorCodes[r.error]!);
     _timeout?.cancel();
@@ -121,7 +128,12 @@ class HostSession {
     final settings = service.settings;
     final allowed = await service.ask(
       this,
-      pairingCode: comparisonCode(settings.signer.publicKey, key, viewerNonce),
+      pairingCode: comparisonCode(
+        hostKey: settings.signer.publicKey,
+        viewerKey: key,
+        viewerNonce: viewerNonce,
+        hostNonce: _challenge.pairNonce,
+      ),
     );
     if (!allowed) return _fail('denied');
     final name = settings.deviceName;
