@@ -180,11 +180,16 @@ habitual en datos móviles y empresas.
 
 ## Instaladores
 
-`.github/workflows/build.yml` compila las seis versiones en GitHub
-Actions cuando lo inicias a mano (**Actions → Compilar → Run workflow**). La
-variable de repositorio `REMOTO_SERVER` deja configurado tu servidor. Antes de
-distribuirlos falta firmarlos: Android usa la llave de depuración, macOS y
-Windows mostrarán advertencias, e iOS exige una cuenta de desarrollador de Apple.
+`.github/workflows/build.yml` compila las versiones de Windows, Linux,
+Android y web en GitHub Actions cuando lo inicias a mano (**Actions → Compilar →
+Run workflow**). La variable de repositorio `REMOTO_SERVER` deja configurado tu
+servidor. Windows mostrará una advertencia, porque su versión no está firmada.
+
+El APK se firma siempre con la misma llave, para poder actualizarlo sin
+desinstalar. Está en los secretos `ANDROID_KEYSTORE` (el archivo PKCS#12, con
+alias `remoto`, en base64) y `ANDROID_KEYSTORE_PASSWORD`. Si usas otra, cambia
+también su huella, `ANDROID_CERT`, en el flujo. Guarda un respaldo: sin la llave
+hay que desinstalar la app y emparejar de nuevo.
 
 ## Seguridad
 

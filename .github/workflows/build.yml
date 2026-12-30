@@ -11,6 +11,8 @@ permissions:
 
 env:
   FLUTTER_VERSION: 3.50.4
+  # Huella pública del certificado con que se firma el APK.
+  ANDROID_CERT: 7bfa4b6434c3ab129de327d48789b31d5eccdb676025b949f0f92f589dcc0480
 
 jobs:
   test:
@@ -45,10 +47,27 @@ jobs:
       - if: matrix.name == 'android'
         uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
+      - if: matrix.name == 'android'
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          [ -n "$KEYSTORE" ] || { echo "::error::Falta el secreto ANDROID_KEYSTORE"; exit 1; }
+          (umask 077; printf %s "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/remoto.p12")
+          echo "REMOTO_KEYSTORE=$RUNNER_TEMP/remoto.p12" >> "$GITHUB_ENV"
       # Servidor por defecto de la app: variable REMOTO_SERVER del repositorio.
       - run: cd app && flutter build ${{ matrix.build }} --release --dart-define=REMOTO_SERVER=${{ vars.REMOTO_SERVER }}
+        env:
+          REMOTO_KEYSTORE_PASSWORD: ${{ matrix.name == 'android' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+      # Con otra firma, Android no dejaría actualizar la app.
+      - if: matrix.name == 'android'
+        run: |
+          signer=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$signer" verify --print-certs ${{ matrix.out }} | tee firma.txt
+          grep -q "certificate SHA-256 digest: $ANDROID_CERT" firma.txt
       - if: matrix.name == 'android'
         run: cd app/android && ./gradlew app:testDebugUnitTest
+      - if: always() && matrix.name == 'android'
+        run: rm -f "$RUNNER_TEMP/remoto.p12"
       - uses: actions/upload-artifact@v4
         with:
           name: remoto-${{ matrix.name }}

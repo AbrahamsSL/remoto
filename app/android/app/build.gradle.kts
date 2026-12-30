@@ -29,11 +29,24 @@ android {
         versionName = flutter.versionName
     }
 
+    // La llave de Remoto no está en el repositorio. Sin ella se firma con la de
+    // depuración: sirve para probar, pero no actualiza una app ya instalada.
+    val keystore = System.getenv("REMOTO_KEYSTORE").orEmpty()
+    if (keystore.isNotEmpty()) {
+        signingConfigs.create("remoto") {
+            val password = System.getenv("REMOTO_KEYSTORE_PASSWORD")
+            storeFile = file(keystore)
+            storeType = "PKCS12"
+            storePassword = password
+            keyAlias = "remoto"
+            keyPassword = password
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("remoto")
+                ?: signingConfigs.getByName("debug")
         }
     }
 }
