@@ -43,6 +43,8 @@ class FlutterWindow : public Win32Window {
       window_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       tray_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      autostart_channel_;
 
   bool hide_on_close_ = false;
   bool tray_added_ = false;

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:remoto_protocol/remoto_protocol.dart';
 
 import '../core/app_version.dart';
+import '../core/autostart.dart';
 import '../core/settings.dart';
 import '../core/signaling.dart';
 import '../host/host_service.dart';
@@ -587,7 +588,20 @@ class _SettingsDialogState extends State<_SettingsDialog> {
   late final _server = TextEditingController(text: widget.settings.serverUrl);
   late final _name = TextEditingController(text: widget.settings.deviceName);
   late final Future<String> _version = readAppVersion();
+  bool? _autostart;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    if (Autostart.supported) {
+      unawaited(
+        Autostart.isEnabled().then((v) {
+          if (mounted) setState(() => _autostart = v);
+        }),
+      );
+    }
+  }
 
   @override
   void dispose() {
@@ -635,6 +649,23 @@ class _SettingsDialogState extends State<_SettingsDialog> {
               border: OutlineInputBorder(),
             ),
           ),
+          if (Autostart.supported) ...[
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              value: _autostart ?? false,
+              onChanged: _autostart == null
+                  ? null
+                  : (v) async {
+                      setState(() => _autostart = v);
+                      await Autostart.setEnabled(v);
+                    },
+              title: const Text('Abrir al iniciar sesión'),
+              subtitle: const Text(
+                'Inicia Remoto automáticamente al encender este equipo.',
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           FutureBuilder<String>(
             future: _version,
