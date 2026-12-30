@@ -98,7 +98,73 @@ Si algo falla, ejecuta `./remoto` desde una terminal, repite el paso y guarda lo
 que imprima, junto con `plasmashell --version` y
 `journalctl --user -b -u xdg-desktop-portal -u plasma-xdg-desktop-portal-kde`.
 
-## Usarlo desde internet
+## Usarlo con Tailscale
+
+Permite conectarse desde cualquier red sin contratar un servidor: el de Remoto
+corre en el mismo computador que quieres controlar, que debe estar encendido y
+sin suspenderse. Instala [Tailscale](https://tailscale.com/download) en el
+computador y en el teléfono, con la misma cuenta.
+
+Compila el servidor una vez y anota la IP de Tailscale del computador (`100.x.y.z`):
+
+```sh
+cd server && dart pub get && dart compile exe bin/server.dart -o remoto-server
+# en Windows: -o remoto-server.exe
+tailscale ip -4
+```
+
+`LISTEN_ADDRESS` hace que el servidor escuche solo en esa IP, y no en el Wi-Fi.
+Si Tailscale aún no está conectado, el servidor termina con un aviso; los
+arranques automáticos de abajo lo reintentan. Su aviso «sin TURN» no importa aquí:
+Tailscale ya resuelve esas redes.
+
+**Linux.** Copia el servidor con `sudo install remoto-server /usr/local/bin/`,
+crea `/etc/systemd/system/remoto.service` con tu IP y actívalo con
+`sudo systemctl enable --now remoto`:
+
+```ini
+[Unit]
+Description=Servidor de Remoto
+After=tailscaled.service
+
+[Service]
+Environment=LISTEN_ADDRESS=100.x.y.z
+ExecStart=/usr/local/bin/remoto-server
+DynamicUser=yes
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+**Windows.** En PowerShell como administrador, con tu usuario de siempre. Cambia
+la IP y las rutas. El servidor parte al iniciar sesión:
+
+```powershell
+$servidor = "C:\Remoto\remoto-server.exe"
+$app = "C:\Remoto\remoto.exe"
+$bucle = "`$env:LISTEN_ADDRESS='100.x.y.z'; while (1) { & '$servidor'; Start-Sleep 5 }"
+Register-ScheduledTask "Servidor de Remoto" -Trigger (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME") `
+  -Action (New-ScheduledTaskAction powershell.exe "-WindowStyle Hidden -Command `"$bucle`"") `
+  -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)
+Start-ScheduledTask "Servidor de Remoto"
+foreach ($p in $servidor, $app) {
+  New-NetFirewallRule -DisplayName "Remoto por Tailscale" -Program $p -Direction Inbound -Action Allow -RemoteAddress 100.64.0.0/10
+}
+```
+
+**En la app del computador**, abre **Ajustes** y escribe `100.x.y.z:8080`, no
+`localhost`: esa dirección es la que va en el QR. Después empareja como siempre.
+Si ya habías emparejado con otra dirección, hazlo de nuevo.
+
+**Android.** Activa la VPN de Tailscale antes de escanear el QR y cada vez que te
+conectes. Si limitaste Tailscale a ciertas apps, incluye a Remoto.
+
+Si usas el nombre del equipo en vez de la IP, escribe `ws://` delante:
+`ws://mi-pc.mi-red.ts.net:8080`.
+
+## Usarlo desde internet, con un servidor propio
 
 Necesitas un servidor con IP pública y un dominio que apunte a él. Abre los
 puertos 80 y 443 (TCP), 3478 (TCP y UDP) y 49160-49400 (UDP).
