@@ -1,0 +1,382 @@
+/// Emparejamiento por QR y autenticación mutua con llaves propias de cada
+/// dispositivo (Ed25519).
+///
+/// El QR lleva la llave pública del computador y un secreto de un solo uso por
+/// un canal que el servidor no ve: la pantalla. Desde ahí, cada conexión se
+/// firma con un desafío nuevo y el SDP completo, que contiene la huella DTLS.
+library;
+
+import 'dart:convert';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart' as hash;
+import 'package:cryptography/cryptography.dart'
+    show KeyPairType, Signature, SimplePublicKey;
+import 'package:cryptography/dart.dart';
+
+import 'remoto_protocol.dart';
+
+final _ed25519 = DartEd25519(sha512: const DartSha512());
+final _random = Random.secure();
+
+Uint8List randomBytes(int n) =>
+    Uint8List.fromList([for (var i = 0; i < n; i++) _random.nextInt(256)]);
+
+String _encode(List<int> b) => base64Url.encode(b).replaceAll('=', '');
+
+Uint8List? _decode(Object? s, int length) {
+  if (s is! String || s.length > 200) return null;
+  try {
+    final b = base64Url.decode(base64Url.normalize(s));
+    // Una sola forma escrita por valor: la llave sirve como identificador.
+    return b.length == length && _encode(b) == s ? b : null;
+  } on FormatException {
+    return null;
+  }
+}
+
+bool isPublicKey(Object? s) => _decode(s, 32) != null;
+
+/// Quien firma por este dispositivo. Es una interfaz para poder reemplazarla
+/// por una que pida huella o PIN antes de cada firma.
+abstract interface class DeviceSigner {
+  /// Llave pública en base64url, sin relleno. Identifica al dispositivo.
+  String get publicKey;
+  Future<String> sign(String message);
+}
+
+class Ed25519Signer implements DeviceSigner {
+  Ed25519Signer._(this._seed, this.publicKey);
+
+  final Uint8List _seed;
+  @override
+  final String publicKey;
+
+  static String newSeed() => _encode(randomBytes(32));
+
+  static Future<Ed25519Signer> fromSeed(String seed) async {
+    final bytes = _decode(seed, 32);
+    if (bytes == null) throw const FormatException('Semilla inválida');
+    final pair = await _ed25519.newKeyPairFromSeed(bytes);
+    return Ed25519Signer._(
+      bytes,
+      _encode((await pair.extractPublicKey()).bytes),
+    );
+  }
+
+  @override
+  Future<String> sign(String message) async {
+    final pair = await _ed25519.newKeyPairFromSeed(_seed);
+    final s = await _ed25519.sign(utf8.encode(message), keyPair: pair);
+    return _encode(s.bytes);
+  }
+}
+
+Future<bool> verifySignature(
+  String publicKey,
+  String message,
+  Object? signature,
+) async {
+  final key = _decode(publicKey, 32), sig = _decode(signature, 64);
+  if (key == null || sig == null) return false;
+  try {
+    return await _ed25519.verify(
+      utf8.encode(message),
+      signature: Signature(
+        sig,
+        publicKey: SimplePublicKey(key, type: KeyPairType.ed25519),
+      ),
+    );
+  } catch (_) {
+    // Puntos que no pertenecen a la curva.
+    return false;
+  }
+}
+
+enum Purpose { pair, connect }
+
+/// Texto que se firma. Fija propósito, rol, ambos extremos y ambos nonces, así
+/// que una firma no sirve en otra sesión, en el otro sentido ni para otra cosa.
+String transcript({
+  required Purpose purpose,
+  required Role role,
+  required String deviceId,
+  required String hostKey,
+  required String viewerKey,
+  required String hostNonce,
+  required String viewerNonce,
+  required String name,
+  String sdp = '',
+}) => [
+  'remoto-auth-v2',
+  purpose.name,
+  role.name,
+  deviceId,
+  hostKey,
+  viewerKey,
+  hostNonce,
+  viewerNonce,
+  hash.sha256.convert(utf8.encode(jsonEncode([name, sdp]))),
+].join('\n');
+
+String _proof(List<int> secret, String message) =>
+    hash.Hmac(hash.sha256, secret).convert(utf8.encode(message)).toString();
+
+/// Número que ambas pantallas muestran al emparejar. Si alguien más alcanzó a
+/// escanear el QR, no coincidirá con el del celular propio.
+String comparisonCode(String hostKey, String viewerKey, String viewerNonce) {
+  final h = hash.sha256
+      .convert(utf8.encode('remoto-codigo\n$hostKey\n$viewerKey\n$viewerNonce'))
+      .bytes;
+  final n = (h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) % 1000000;
+  final s = n.toString().padLeft(6, '0');
+  return '${s.substring(0, 3)} ${s.substring(3)}';
+}
+
+/// Contenido del QR.
+class PairingCode {
+  const PairingCode({
+    required this.server,
+    required this.deviceId,
+    required this.hostKey,
+    required this.secret,
+  });
+
+  final String server, deviceId, hostKey, secret;
+
+  String encode() => Uri(
+    scheme: 'remoto',
+    host: 'pair',
+    queryParameters: {
+      'v': '1',
+      's': server,
+      'i': deviceId,
+      'k': hostKey,
+      'x': secret,
+    },
+  ).toString();
+
+  static PairingCode? parse(String text) {
+    final uri = text.length > 1000 ? null : Uri.tryParse(text.trim());
+    if (uri == null || uri.scheme != 'remoto' || uri.host != 'pair') {
+      return null;
+    }
+    final Map<String, String> q;
+    try {
+      q = uri.queryParameters;
+    } catch (_) {
+      return null;
+    }
+    final server = Uri.tryParse(q['s'] ?? '');
+    final id = parseDeviceId(q['i'] ?? '');
+    if (q['v'] != '1' ||
+        server == null ||
+        server.host.isEmpty ||
+        !const {'ws', 'wss'}.contains(server.scheme) ||
+        id == null ||
+        !isPublicKey(q['k']) ||
+        _decode(q['x'], 16) == null) {
+      return null;
+    }
+    return PairingCode(
+      server: server.toString(),
+      deviceId: id,
+      hostKey: q['k']!,
+      secret: q['x']!,
+    );
+  }
+}
+
+/// Invitación vigente en el computador: vence y se gasta con el primer uso.
+class PairingInvite {
+  PairingInvite({
+    this.lifetime = const Duration(minutes: 2),
+    DateTime Function()? now,
+  }) : _now = now ?? DateTime.now {
+    expiresAt = _now().add(lifetime);
+  }
+
+  final Duration lifetime;
+  final DateTime Function() _now;
+  late final DateTime expiresAt;
+  final _secret = randomBytes(16);
+  bool _used = false;
+
+  String get secret => _encode(_secret);
+  bool get used => _used;
+  bool get valid => !_used && _now().isBefore(expiresAt);
+
+  /// La invalida, por ejemplo al cerrar la ventana del QR.
+  void cancel() => _used = true;
+}
+
+enum AuthError {
+  /// Mensaje mal formado, firma que no calza o SDP alterado.
+  signature,
+
+  /// El desafío de esta sesión ya se usó.
+  replay,
+
+  /// No hay invitación vigente que corresponda.
+  invite,
+
+  /// El dispositivo no está emparejado, o fue revocado.
+  unpaired,
+}
+
+typedef AuthResult = ({String? viewerKey, AuthError? error});
+
+/// Un desafío del computador. Admite un solo intento de respuesta.
+class HostChallenge {
+  HostChallenge({required this.deviceId, required this.hostKey});
+
+  final String deviceId, hostKey;
+  final nonce = randomHex(16);
+  bool _answered = false;
+
+  static AuthResult _fail(AuthError e) => (viewerKey: null, error: e);
+
+  Future<AuthResult> verifyPair(
+    Map<String, dynamic> m, {
+    required PairingInvite? invite,
+  }) async {
+    if (_answered) return _fail(AuthError.replay);
+    _answered = true;
+    final text = _transcriptOf(m, Purpose.pair, '');
+    if (text == null) return _fail(AuthError.signature);
+    if (invite == null || !invite.valid) return _fail(AuthError.invite);
+    if (!sameMac(_proof(invite._secret, text), m['proof'])) {
+      return _fail(AuthError.invite);
+    }
+    // Se gasta antes de cualquier espera: dos intentos a la vez no pasan.
+    invite._used = true;
+    final key = m['pub'] as String;
+    return await verifySignature(key, text, m['sig'])
+        ? (viewerKey: key, error: null)
+        : _fail(AuthError.signature);
+  }
+
+  Future<AuthResult> verifyConnect(
+    Map<String, dynamic> m, {
+    required bool Function(String viewerKey) isPaired,
+  }) async {
+    if (_answered) return _fail(AuthError.replay);
+    _answered = true;
+    final sdp = m['sdp'];
+    if (sdp is! String || !sdp.contains('a=fingerprint:')) {
+      return _fail(AuthError.signature);
+    }
+    final text = _transcriptOf(m, Purpose.connect, sdp);
+    if (text == null) return _fail(AuthError.signature);
+    final key = m['pub'] as String;
+    if (!isPaired(key)) return _fail(AuthError.unpaired);
+    if (!await verifySignature(key, text, m['sig'])) {
+      return _fail(AuthError.signature);
+    }
+    // Pudo revocarse mientras se verificaba.
+    return isPaired(key)
+        ? (viewerKey: key, error: null)
+        : _fail(AuthError.unpaired);
+  }
+
+  String? _transcriptOf(Map<String, dynamic> m, Purpose purpose, String sdp) {
+    final pub = m['pub'], viewerNonce = m['nonce'], name = m['name'];
+    if (!isPublicKey(pub) || !isNonce(viewerNonce) || name is! String) {
+      return null;
+    }
+    return transcript(
+      purpose: purpose,
+      role: Role.viewer,
+      deviceId: deviceId,
+      hostKey: hostKey,
+      viewerKey: pub as String,
+      hostNonce: nonce,
+      viewerNonce: viewerNonce as String,
+      name: name,
+      sdp: sdp,
+    );
+  }
+
+  /// Respuesta firmada, que prueba al celular que este es su computador.
+  Future<String> signReply(
+    DeviceSigner signer, {
+    required Purpose purpose,
+    required String viewerKey,
+    required String viewerNonce,
+    required String name,
+    String sdp = '',
+  }) => signer.sign(
+    transcript(
+      purpose: purpose,
+      role: Role.host,
+      deviceId: deviceId,
+      hostKey: hostKey,
+      viewerKey: viewerKey,
+      hostNonce: nonce,
+      viewerNonce: viewerNonce,
+      name: name,
+      sdp: sdp,
+    ),
+  );
+}
+
+/// El lado del celular en una sesión.
+class ViewerAuth {
+  ViewerAuth({
+    required this.signer,
+    required this.deviceId,
+    required this.hostKey,
+    required this.hostNonce,
+    required this.name,
+  });
+
+  final DeviceSigner signer;
+  final String deviceId, hostKey, hostNonce, name;
+  final nonce = randomHex(16);
+
+  String _text(Purpose p, Role r, String name, String sdp) => transcript(
+    purpose: p,
+    role: r,
+    deviceId: deviceId,
+    hostKey: hostKey,
+    viewerKey: signer.publicKey,
+    hostNonce: hostNonce,
+    viewerNonce: nonce,
+    name: name,
+    sdp: sdp,
+  );
+
+  Map<String, dynamic> _message(String sig) => {
+    'pub': signer.publicKey,
+    'nonce': nonce,
+    'name': name,
+    'sig': sig,
+  };
+
+  Future<Map<String, dynamic>> pairMessage(String secret) async {
+    final text = _text(Purpose.pair, Role.viewer, name, '');
+    return {
+      ..._message(await signer.sign(text)),
+      'proof': _proof(_decode(secret, 16)!, text),
+    };
+  }
+
+  Future<Map<String, dynamic>> connectMessage(String sdp) async => {
+    ..._message(
+      await signer.sign(_text(Purpose.connect, Role.viewer, name, sdp)),
+    ),
+    'sdp': sdp,
+  };
+
+  Future<bool> verifyReply(
+    Object? signature, {
+    required Purpose purpose,
+    required String hostName,
+    String sdp = '',
+  }) => verifySignature(
+    hostKey,
+    _text(purpose, Role.host, hostName, sdp),
+    signature,
+  );
+}
