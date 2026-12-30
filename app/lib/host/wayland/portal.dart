@@ -48,7 +48,7 @@ class PortalStream {
 /// Sesión de control remoto de xdg-desktop-portal, con pantalla, mouse y
 /// teclado en un solo permiso.
 class PortalSession {
-  PortalSession._(this._bus);
+  PortalSession._(this._bus, [this._grace = Duration.zero]);
 
   static const _name = 'org.freedesktop.portal.Desktop';
   static const _remote = 'org.freedesktop.portal.RemoteDesktop';
@@ -58,6 +58,18 @@ class PortalSession {
   static const _keyboard = 1, _pointer = 2;
 
   final DBusClient _bus;
+
+  /// Cuánto esperar al portal si se cancela con un permiso guardado en uso.
+  final Duration _grace;
+
+  /// El permiso guardado ya se entregó y falta recibir el siguiente. Cortar
+  /// ahora lo perdería, y el escritorio volvería a preguntar en pantalla.
+  bool _restoring = false;
+  bool _closeLater = false;
+
+  /// Turnos para usar el permiso guardado: quien se reconecta de inmediato
+  /// debe leer el nuevo y no el que se acaba de gastar.
+  static final _turns = Expando<Future<void>>();
   late final _portal = DBusRemoteObject(
     _bus,
     name: _name,
@@ -88,10 +100,12 @@ class PortalSession {
     DBusClient bus,
     PortalTokenStore tokens, {
     Duration timeout = const Duration(seconds: 60),
+    Duration grace = const Duration(seconds: 5),
   }) {
-    final s = PortalSession._(bus);
+    final s = PortalSession._(bus, grace);
     s.ready = s._start(tokens, timeout).onError<Object>((e, st) async {
       await s.close();
+      if (s._closeLater) await s._closeRemote(s._session!);
       Error.throwWithStackTrace(
         e is PortalException ? e : PortalException(PortalError.failed, '$e'),
         st,
@@ -141,18 +155,10 @@ class PortalSession {
     ).listen((_) => unawaited(close()));
 
     final canPersist = version >= 2;
-    final token = canPersist ? await tokens.read() : null;
-    final Map<String, DBusValue> result;
-    try {
-      result = await _askPermission(session, canPersist, token, timeout);
-    } catch (_) {
-      // El permiso guardado ya no sirve, o el usuario no quiere continuar.
-      if (token != null) await tokens.write(null);
-      rethrow;
-    }
-    if (isClosed) throw const PortalException(PortalError.denied);
-    final next = result['restore_token']?.asString();
-    if (canPersist) await tokens.write(next);
+    final result = canPersist
+        ? await _restore(session, tokens, timeout)
+        : await _askPermission(session, false, null, timeout);
+    if (isClosed) throw const PortalException(PortalError.denied, 'cancelado');
 
     final devices = result['devices']?.asUint32() ?? 0;
     canPoint = devices & _pointer != 0;
@@ -163,6 +169,38 @@ class PortalSession {
     ];
     if (streams.isEmpty) {
       throw const PortalException(PortalError.denied, 'sin pantallas');
+    }
+  }
+
+  /// Pide permiso con el guardado, si hay, y guarda el siguiente aunque
+  /// entretanto se haya cancelado.
+  Future<Map<String, DBusValue>> _restore(
+    DBusObjectPath session,
+    PortalTokenStore tokens,
+    Duration timeout,
+  ) async {
+    final before = _turns[tokens] ?? Future<void>.value();
+    final done = Completer<void>();
+    _turns[tokens] = done.future;
+    try {
+      await Future.any([before, closed]);
+      final token = await tokens.read();
+      if (isClosed) {
+        throw const PortalException(PortalError.denied, 'cancelado');
+      }
+      _restoring = token != null;
+      try {
+        final result = await _askPermission(session, true, token, timeout);
+        await tokens.write(result['restore_token']?.asString());
+        return result;
+      } catch (_) {
+        // El permiso guardado ya no sirve, o el usuario no quiere continuar.
+        if (token != null) await tokens.write(null);
+        rethrow;
+      }
+    } finally {
+      _restoring = false;
+      done.complete(before);
     }
   }
 
@@ -219,6 +257,12 @@ class PortalSession {
     }
   }
 
+  /// Momento de abandonar una pregunta. Con un permiso guardado el portal
+  /// contesta solo, salvo que ya no sirva y haya mostrado el aviso.
+  late final Future<void> _abandoned = closed.then(
+    (_) => _restoring ? Future<void>.delayed(_grace) : null,
+  );
+
   /// Llama a un método que contesta con una señal en un objeto aparte.
   Future<Map<String, DBusValue>> _ask(
     String interface,
@@ -250,7 +294,7 @@ class PortalSession {
       ], replySignature: DBusSignature('o'));
       final signal = await Future.any([
         response.future,
-        closed.then<DBusSignal>(
+        _abandoned.then<DBusSignal>(
           (_) => throw const PortalException(PortalError.denied, 'cancelado'),
         ),
       ]).timeout(timeout);
@@ -348,7 +392,13 @@ class PortalSession {
     _closed.complete();
     await _closedSignal?.cancel();
     final session = _session;
-    if (session != null) await _closeRemote(session);
+    if (session == null) return;
+    // Con un permiso en uso la cierra [start], al recibir el siguiente.
+    if (_restoring) {
+      _closeLater = true;
+    } else {
+      await _closeRemote(session);
+    }
   }
 
   Future<void> _closeRemote(DBusObjectPath path, {bool request = false}) async {

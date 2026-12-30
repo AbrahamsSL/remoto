@@ -1,6 +1,7 @@
 @TestOn('linux')
 library;
 
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:dbus/dbus.dart';
@@ -108,6 +109,98 @@ void main() {
     await expectLater(s.ready, fails(PortalError.denied));
     expect(portal.closedRequests, hasLength(1));
     expect(portal.openSessions, isEmpty);
+  });
+
+  group('cortar con un permiso guardado en uso', () {
+    Future<void> until(bool Function() ready) async {
+      while (!ready()) {
+        await Future<void>.delayed(const Duration(milliseconds: 2));
+      }
+    }
+
+    setUp(() async {
+      await (await open()).close();
+      expect((portal.dialogs, tokens.token), (1, 'permiso-1'));
+    });
+
+    Future<void> nextDoesNotAsk() async {
+      portal.startGate = null;
+      final s = await open();
+      expect(portal.dialogs, 1);
+      await s.close();
+      expect(portal.openSessions, isEmpty);
+    }
+
+    test('antes de la respuesta: la espera y guarda el siguiente', () async {
+      portal.startGate = Completer();
+      final s = PortalSession.start(bus, tokens);
+      await until(() => portal.starts == 2);
+      await s.close();
+      portal.startGate!.complete();
+      await expectLater(s.ready, fails(PortalError.denied));
+      expect(tokens.token, 'permiso-2');
+      expect(portal.openSessions, isEmpty);
+      await nextDoesNotAsk();
+    });
+
+    test('justo después de la respuesta', () async {
+      late PortalSession s;
+      final slow = SlowTokens(tokens, () => s.close());
+      s = PortalSession.start(bus, slow);
+      await expectLater(s.ready, fails(PortalError.denied));
+      expect(tokens.token, 'permiso-2');
+      expect(portal.openSessions, isEmpty);
+      await nextDoesNotAsk();
+    });
+
+    test('en cualquier momento de la apertura', () async {
+      for (var ms = 0; ms < 25; ms++) {
+        final s = PortalSession.start(bus, tokens);
+        await Future<void>.delayed(Duration(milliseconds: ms));
+        await s.close();
+        await s.ready.catchError((_) {});
+        expect(portal.openSessions, isEmpty, reason: '$ms ms');
+      }
+      await nextDoesNotAsk();
+    });
+
+    test('quien reconecta de inmediato tampoco ve el aviso', () async {
+      portal.startGate = Completer();
+      final a = PortalSession.start(bus, tokens);
+      await until(() => portal.starts == 2);
+      await a.close();
+      // Otro que llega y se va mientras espera no adelanta al siguiente.
+      final b = PortalSession.start(bus, tokens);
+      await b.close();
+      await expectLater(b.ready, fails(PortalError.denied));
+      final c = PortalSession.start(bus, tokens);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(portal.starts, 2);
+      final gate = portal.startGate!;
+      portal.startGate = null;
+      gate.complete();
+      await c.ready;
+      expect(portal.dialogs, 1);
+      await c.close();
+      expect(portal.openSessions, isEmpty);
+    });
+
+    test('si ya no servía y salió el aviso, lo retira', () async {
+      portal
+        ..validToken = null
+        ..answer = null;
+      final s = PortalSession.start(
+        bus,
+        tokens,
+        grace: const Duration(milliseconds: 100),
+      );
+      await until(() => portal.dialogs == 2);
+      await s.close();
+      await expectLater(s.ready, fails(PortalError.denied));
+      expect(portal.closedRequests, hasLength(1));
+      expect(portal.openSessions, isEmpty);
+      expect(tokens.token, isNull);
+    });
   });
 
   test('cerrada desde el escritorio: avisa y deja de enviar', () async {

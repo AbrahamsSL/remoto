@@ -38,6 +38,11 @@ class FakePortal extends DBusObject {
   String? validToken;
   int _tokens = 0;
   final log = <String>[];
+
+  /// Si está, `Start` espera a que se complete antes de contestar.
+  Completer<void>? startGate;
+  int starts = 0;
+  bool _restored = false;
   final openSessions = <DBusObjectPath>{};
   Map<String, DBusValue> deviceOptions = {}, sourceOptions = {};
   final closedRequests = <DBusObjectPath>[];
@@ -105,6 +110,10 @@ class FakePortal extends DBusObject {
         await respond(0, {'session_handle': DBusString(session.value)});
       case 'SelectDevices':
         deviceOptions = options;
+        // Como el portal real, lo gasta aquí y no en `Start`.
+        final token = options['restore_token']?.asString();
+        _restored = token != null && token == validToken;
+        if (token != null) validToken = null;
         await respond(0);
       case 'SelectSources':
         // El portal real rechaza guardar el permiso aquí.
@@ -114,10 +123,12 @@ class FakePortal extends DBusObject {
         sourceOptions = options;
         await respond(0);
       case 'Start':
-        final token = deviceOptions['restore_token']?.asString();
-        final restored = token != null && token == validToken;
-        validToken = null; // sirve una sola vez
-        if (!restored) {
+        starts++;
+        if (startGate != null) {
+          unawaited(startGate!.future.then((_) => _answerStart(args, respond)));
+          break;
+        }
+        if (!_restored) {
           dialogs++;
           await _bus.registerObject(
             _Closable(request, () => closedRequests.add(request)),
@@ -128,19 +139,28 @@ class FakePortal extends DBusObject {
             break;
           }
         }
-        if (remember && version >= 2) validToken = 'permiso-${++_tokens}';
-        await respond(0, {
-          'devices': DBusUint32(devices),
-          'streams': DBusArray(DBusSignature('(ua{sv})'), [
-            _stream(41, 1536, 864),
-            _stream(42, 1920, 1080),
-          ]),
-          'restore_token': ?validToken == null ? null : DBusString(validToken!),
-        });
+        await _answerStart(args, respond);
       default:
         return DBusMethodErrorResponse.unknownMethod();
     }
     return DBusMethodSuccessResponse([request]);
+  }
+
+  Future<void> _answerStart(
+    List<DBusValue> args,
+    Future<void> Function(int, [Map<String, DBusValue>]) respond,
+  ) async {
+    // Con la sesión cerrada ya no entrega otro permiso.
+    if (!openSessions.contains(args[0])) return respond(2);
+    validToken = remember && version >= 2 ? 'permiso-${++_tokens}' : null;
+    await respond(0, {
+      'devices': DBusUint32(devices),
+      'streams': DBusArray(DBusSignature('(ua{sv})'), [
+        _stream(41, 1536, 864),
+        _stream(42, 1920, 1080),
+      ]),
+      if (validToken != null) 'restore_token': DBusString(validToken!),
+    });
   }
 
   static DBusValue _stream(int node, int w, int h) => DBusStruct([
@@ -234,4 +254,18 @@ class MemoryTokens implements PortalTokenStore {
   Future<String?> read() async => token;
   @override
   Future<void> write(String? t) async => token = t;
+}
+
+/// Avisa en el momento en que llega un permiso nuevo.
+class SlowTokens implements PortalTokenStore {
+  SlowTokens(this._inner, this._onWrite);
+  final PortalTokenStore _inner;
+  final Future<void> Function() _onWrite;
+  @override
+  Future<String?> read() => _inner.read();
+  @override
+  Future<void> write(String? t) async {
+    await _onWrite();
+    await _inner.write(t);
+  }
 }
