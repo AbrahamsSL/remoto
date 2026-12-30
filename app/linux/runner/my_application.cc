@@ -28,6 +28,17 @@ static gboolean window_delete_event_cb(GtkWidget* widget,
   return FALSE;
 }
 
+// Fuera de la llamada desde Dart: destruir la ventana destruye también el motor
+// que todavía espera la respuesta.
+static gboolean quit_cb(gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->main_window != nullptr) {
+    gtk_widget_destroy(GTK_WIDGET(self->main_window));
+  }
+  g_application_quit(G_APPLICATION(self));
+  return G_SOURCE_REMOVE;
+}
+
 static void window_method_call_cb(FlMethodChannel* /*channel*/,
                                   FlMethodCall* call,
                                   gpointer user_data) {
@@ -47,18 +58,9 @@ static void window_method_call_cb(FlMethodChannel* /*channel*/,
       gtk_window_present(self->main_window);
     }
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
-  } else if (strcmp(method, "hide") == 0) {
-    if (self->main_window != nullptr) {
-      gtk_widget_hide(GTK_WIDGET(self->main_window));
-    }
-    response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
   } else if (strcmp(method, "quit") == 0) {
     self->hide_on_close = FALSE;
-    if (self->main_window != nullptr) {
-      gtk_widget_destroy(GTK_WIDGET(self->main_window));
-      self->main_window = nullptr;
-    }
-    g_application_quit(G_APPLICATION(self));
+    g_idle_add(quit_cb, self);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
   } else {
     response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());

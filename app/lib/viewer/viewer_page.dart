@@ -692,9 +692,7 @@ class _ViewerPageState extends State<ViewerPage>
           for (final q in VideoQuality.values)
             PopupMenuItem(
               value: q,
-              child: Text(
-                q == _session.quality ? '✓ ${q.label}' : q.label,
-              ),
+              child: Text(q == _session.quality ? '✓ ${q.label}' : q.label),
             ),
         ],
       ),

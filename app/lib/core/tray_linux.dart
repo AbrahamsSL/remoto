@@ -65,11 +65,9 @@ class LinuxTrayDriver implements TrayDriver {
     await bus.registerObject(_item!);
 
     try {
-      await watcher.callMethod(
-        _watcherIface,
-        'RegisterStatusNotifierItem',
-        [const DBusString(_itemPath)],
-      );
+      await watcher.callMethod(_watcherIface, 'RegisterStatusNotifierItem', [
+        const DBusString(_itemPath),
+      ]);
       _registered = true;
       return true;
     } catch (_) {
@@ -190,24 +188,19 @@ class _RemotoStatusNotifierItem extends DBusObject {
     }
     if (prev.hasViewer != next.hasViewer) {
       emitSignal(_iface, 'NewIcon');
-      emitSignal(
-        _iface,
-        'NewStatus',
-        [DBusString(next.hasViewer ? 'NeedsAttention' : 'Active')],
-      );
+      emitSignal(_iface, 'NewStatus', [
+        DBusString(next.hasViewer ? 'NeedsAttention' : 'Active'),
+      ]);
     }
   }
 
-  DBusValue _pixmapValue(Uint8List argb) => DBusArray(
-    DBusSignature('(iiay)'),
-    [
-      DBusStruct([
-        const DBusInt32(22),
-        const DBusInt32(22),
-        DBusArray.byte(argb),
-      ]),
-    ],
-  );
+  DBusValue _pixmapValue(Uint8List argb) => DBusArray(DBusSignature('(iiay)'), [
+    DBusStruct([
+      const DBusInt32(22),
+      const DBusInt32(22),
+      DBusArray.byte(argb),
+    ]),
+  ]);
 
   DBusValue _tooltipValue() => DBusStruct([
     const DBusString(''),
@@ -302,17 +295,16 @@ class _RemotoDBusMenu extends DBusObject {
     ]);
   }
 
-  DBusValue _item(int id, String label) => DBusVariant(
-    DBusStruct([
-      DBusInt32(id),
-      DBusDict.stringVariant({
-        'label': DBusString(label),
-        'enabled': const DBusBoolean(true),
-        'visible': const DBusBoolean(true),
-      }),
-      DBusArray.variant(const []),
-    ]),
-  );
+  // Sin DBusVariant: DBusArray.variant ya envuelve cada opción.
+  DBusStruct _item(int id, String label) => DBusStruct([
+    DBusInt32(id),
+    DBusDict.stringVariant({
+      'label': DBusString(label),
+      'enabled': const DBusBoolean(true),
+      'visible': const DBusBoolean(true),
+    }),
+    DBusArray.variant(const []),
+  ]);
 
   DBusStruct _layout(int parentId) {
     if (parentId != 0) {
@@ -376,8 +368,8 @@ class _RemotoDBusMenu extends DBusObject {
       case 'GetGroupProperties':
         final ids = methodCall.values.isNotEmpty
             ? (methodCall.values.first as DBusArray).children
-                .map((e) => (e as DBusInt32).value)
-                .toList()
+                  .map((e) => (e as DBusInt32).value)
+                  .toList()
             : <int>[];
         final entries = <DBusValue>[];
         for (final id in ids) {

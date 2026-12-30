@@ -349,7 +349,7 @@ class HostSession {
       case 'monitor':
         unawaited(_switchMonitor(m['id']));
       case 'quality':
-        _quality = VideoQuality.fromCode(m['mode'] as String?);
+        _quality = VideoQuality.fromCode(m['mode']);
         unawaited(_tuneQuality());
       case 'clip':
         final s = m['s'];

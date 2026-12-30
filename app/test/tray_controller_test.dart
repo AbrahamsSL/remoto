@@ -22,7 +22,6 @@ class _MemStore implements SecretStore {
 class _FakeWindow implements WindowDriver {
   bool hideOnClose = false;
   int showCalls = 0;
-  int hideCalls = 0;
   int exitCalls = 0;
 
   @override
@@ -30,9 +29,6 @@ class _FakeWindow implements WindowDriver {
 
   @override
   Future<void> showWindow() async => showCalls++;
-
-  @override
-  Future<void> hideWindow() async => hideCalls++;
 
   @override
   Future<void> exitApp() async => exitCalls++;
@@ -106,29 +102,27 @@ void main() {
     return (settings, host);
   }
 
-  test('Con hosting activo y bandeja disponible, cerrar oculta la ventana',
-      () async {
-    final (settings, host) = await createDeps(hosting: true);
-    final window = _FakeWindow();
-    final tray = _FakeTray(available: true);
-    final controller = TrayController(
-      settings: settings,
-      host: host,
-      window: window,
-      tray: tray,
-    );
+  test(
+    'Con hosting activo y bandeja disponible, cerrar oculta la ventana',
+    () async {
+      final (settings, host) = await createDeps(hosting: true);
+      final window = _FakeWindow();
+      final tray = _FakeTray(available: true);
+      final controller = TrayController(
+        settings: settings,
+        host: host,
+        window: window,
+        tray: tray,
+      );
 
-    await controller.start();
-    expect(controller.shouldHideOnClose, isTrue);
-    expect(window.hideOnClose, isTrue);
+      await controller.start();
+      expect(controller.shouldHideOnClose, isTrue);
+      expect(window.hideOnClose, isTrue);
 
-    await controller.handleCloseRequest();
-    expect(window.hideCalls, 1);
-    expect(window.exitCalls, 0);
-
-    await controller.dispose();
-    host.dispose();
-  });
+      await controller.dispose();
+      host.dispose();
+    },
+  );
 
   test('Con hosting apagado, cerrar termina la app', () async {
     final (settings, host) = await createDeps(hosting: false);
@@ -145,107 +139,104 @@ void main() {
     expect(controller.shouldHideOnClose, isFalse);
     expect(window.hideOnClose, isFalse);
 
-    await controller.handleCloseRequest();
-    expect(window.hideCalls, 0);
-    expect(window.exitCalls, 1);
-    expect(tray.disposeCalls, 1);
-
     host.dispose();
   });
 
-  test('Sin soporte de bandeja en el escritorio, cerrar nunca oculta la app',
-      () async {
-    final (settings, host) = await createDeps(hosting: true);
-    final window = _FakeWindow();
-    final tray = _FakeTray(available: false);
-    final controller = TrayController(
-      settings: settings,
-      host: host,
-      window: window,
-      tray: tray,
-    );
+  test(
+    'Sin soporte de bandeja en el escritorio, cerrar nunca oculta la app',
+    () async {
+      final (settings, host) = await createDeps(hosting: true);
+      final window = _FakeWindow();
+      final tray = _FakeTray(available: false);
+      final controller = TrayController(
+        settings: settings,
+        host: host,
+        window: window,
+        tray: tray,
+      );
 
-    await controller.start();
-    expect(controller.trayAvailable, isFalse);
-    expect(controller.shouldHideOnClose, isFalse);
-    expect(window.hideOnClose, isFalse);
+      await controller.start();
+      expect(controller.trayAvailable, isFalse);
+      expect(controller.shouldHideOnClose, isFalse);
+      expect(window.hideOnClose, isFalse);
 
-    await controller.handleCloseRequest();
-    expect(window.hideCalls, 0);
-    expect(window.exitCalls, 1);
+      host.dispose();
+    },
+  );
 
-    host.dispose();
-  });
+  test(
+    'Salir desde el menú termina de verdad aunque hosting esté activo',
+    () async {
+      final (settings, host) = await createDeps(hosting: true);
+      final window = _FakeWindow();
+      final tray = _FakeTray(available: true);
+      final controller = TrayController(
+        settings: settings,
+        host: host,
+        window: window,
+        tray: tray,
+      );
 
-  test('Salir desde el menú termina de verdad aunque hosting esté activo',
-      () async {
-    final (settings, host) = await createDeps(hosting: true);
-    final window = _FakeWindow();
-    final tray = _FakeTray(available: true);
-    final controller = TrayController(
-      settings: settings,
-      host: host,
-      window: window,
-      tray: tray,
-    );
+      await controller.start();
+      host.setViewer('Honor 600 Pro');
+      await Future<void>.delayed(Duration.zero);
 
-    await controller.start();
-    host.setViewer('Honor 600 Pro');
-    await Future<void>.delayed(Duration.zero);
+      expect(tray.updates.last.hasViewer, isTrue);
+      expect(tray.updates.last.tooltip, contains('Honor 600 Pro'));
 
-    expect(tray.updates.last.hasViewer, isTrue);
-    expect(tray.updates.last.tooltip, contains('Honor 600 Pro'));
+      // Abrir desde el menú muestra la ventana.
+      tray.onOpen!.call();
+      await Future<void>.delayed(Duration.zero);
+      expect(window.showCalls, 1);
 
-    // Abrir desde el menú muestra la ventana.
-    tray.onOpen!.call();
-    await Future<void>.delayed(Duration.zero);
-    expect(window.showCalls, 1);
+      // Desconectar desde el menú corta al viewer y actualiza el estado.
+      tray.onDisconnect!.call();
+      await Future<void>.delayed(Duration.zero);
+      expect(host.disconnectCalls, 1);
+      expect(tray.updates.last.hasViewer, isFalse);
 
-    // Desconectar desde el menú corta al viewer y actualiza el estado.
-    tray.onDisconnect!.call();
-    await Future<void>.delayed(Duration.zero);
-    expect(host.disconnectCalls, 1);
-    expect(tray.updates.last.hasViewer, isFalse);
+      // Salir desactiva hideOnClose, limpia bandeja y termina.
+      tray.onQuit!.call();
+      await Future<void>.delayed(Duration.zero);
+      expect(window.hideOnClose, isFalse);
+      expect(tray.disposeCalls, 1);
+      expect(window.exitCalls, 1);
 
-    // Salir desactiva hideOnClose, limpia bandeja y termina.
-    tray.onQuit!.call();
-    await Future<void>.delayed(Duration.zero);
-    expect(window.hideOnClose, isFalse);
-    expect(tray.disposeCalls, 1);
-    expect(window.exitCalls, 1);
+      host.dispose();
+    },
+  );
 
-    host.dispose();
-  });
+  test(
+    'Una solicitud entrante o de emparejamiento vuelve a mostrar la ventana',
+    () async {
+      final (settings, host) = await createDeps(hosting: true);
+      final window = _FakeWindow();
+      final tray = _FakeTray(available: true);
+      final controller = TrayController(
+        settings: settings,
+        host: host,
+        window: window,
+        tray: tray,
+      );
 
-  test('Una solicitud entrante o de emparejamiento vuelve a mostrar la ventana',
-      () async {
-    final (settings, host) = await createDeps(hosting: true);
-    final window = _FakeWindow();
-    final tray = _FakeTray(available: true);
-    final controller = TrayController(
-      settings: settings,
-      host: host,
-      window: window,
-      tray: tray,
-    );
+      await controller.start();
+      expect(window.showCalls, 0);
 
-    await controller.start();
-    expect(window.showCalls, 0);
+      final c = Completer<bool>();
+      host.setPendingRequest(
+        PendingRequest('Honor 600 Pro', c, pairingCode: '123456'),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(window.showCalls, 1);
 
-    final c = Completer<bool>();
-    host.setPendingRequest(
-      PendingRequest('Honor 600 Pro', c, pairingCode: '123456'),
-    );
-    await Future<void>.delayed(Duration.zero);
-    expect(window.showCalls, 1);
+      host.setPendingRequest(null);
+      await Future<void>.delayed(Duration.zero);
+      expect(window.showCalls, 1);
 
-    host.setPendingRequest(null);
-    await Future<void>.delayed(Duration.zero);
-    expect(window.showCalls, 1);
-
-    await controller.dispose();
-    host.dispose();
-  });
+      await controller.dispose();
+      host.dispose();
+    },
+  );
 
   test('El ícono ARGB de Linux cambia cuando hay control activo', () {
     final idle = buildTrayIconArgb(active: false);

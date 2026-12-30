@@ -55,7 +55,8 @@ class LinuxAutostart {
     }
     await file.parent.create(recursive: true);
     final escapedExec = _executable.replaceAll('"', r'\"');
-    final content = '''[Desktop Entry]
+    final content =
+        '''[Desktop Entry]
 Type=Application
 Version=1.0
 Name=Remoto

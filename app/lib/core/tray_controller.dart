@@ -31,9 +31,9 @@ class TrayState {
 
 /// Control nativo de la ventana principal en escritorio.
 abstract interface class WindowDriver {
+  /// Qué hace la ventana nativa al cerrarla: ocultarse o terminar la app.
   Future<void> setHideOnClose(bool hide);
   Future<void> showWindow();
-  Future<void> hideWindow();
   Future<void> exitApp();
 }
 
@@ -77,7 +77,8 @@ class TrayController {
 
   /// Solo se oculta al cerrar si el equipo se está compartiendo y existe una
   /// bandeja activa desde donde volver a abrirlo.
-  bool get shouldHideOnClose => !_quitting && _trayAvailable && settings.hosting;
+  bool get shouldHideOnClose =>
+      !_quitting && _trayAvailable && settings.hosting;
 
   TrayState get currentState {
     final viewer = host.connectedTo;
@@ -96,10 +97,7 @@ class TrayController {
         HostStatus.replaced => 'Sesión reemplazada',
         HostStatus.off => 'Desactivado',
       };
-      return TrayState(
-        tooltip: 'Remoto — $detail',
-        hasViewer: false,
-      );
+      return TrayState(tooltip: 'Remoto — $detail', hasViewer: false);
     }
     return const TrayState(tooltip: 'Remoto', hasViewer: false);
   }
@@ -150,16 +148,6 @@ class TrayController {
         _lastTrayState = state;
         await _safe(() => tray.update(state));
       }
-    }
-  }
-
-  /// Decide si cerrar la ventana la oculta o termina la aplicación.
-  Future<void> handleCloseRequest() async {
-    if (_disposed || _quitting) return;
-    if (shouldHideOnClose) {
-      await _safe(() => window.hideWindow());
-    } else {
-      await quit();
     }
   }
 
@@ -218,9 +206,6 @@ class MethodChannelWindowDriver implements WindowDriver {
   Future<void> showWindow() => _channel.invokeMethod<void>('show');
 
   @override
-  Future<void> hideWindow() => _channel.invokeMethod<void>('hide');
-
-  @override
   Future<void> exitApp() => _channel.invokeMethod<void>('quit');
 }
 
@@ -253,10 +238,10 @@ class MethodChannelTrayDriver implements TrayDriver {
   }
 
   @override
-  Future<void> update(TrayState state) => _channel.invokeMethod<void>('update', {
-    'tooltip': state.tooltip,
-    'hasViewer': state.hasViewer,
-  });
+  Future<void> update(TrayState state) => _channel.invokeMethod<void>(
+    'update',
+    {'tooltip': state.tooltip, 'hasViewer': state.hasViewer},
+  );
 
   @override
   Future<void> dispose() async {

@@ -5,7 +5,7 @@ enum VideoQuality {
   auto(
     code: 'auto',
     label: 'Automática',
-    maxBitrate: 5 * 1000 * 1000,
+    maxBitrate: 10 * 1000 * 1000,
     maxFramerate: 30,
     scaleResolutionDownBy: 1.0,
     degradationPreference: RTCDegradationPreference.MAINTAIN_RESOLUTION,
@@ -21,7 +21,7 @@ enum VideoQuality {
   high(
     code: 'high',
     label: 'Alta',
-    maxBitrate: 10 * 1000 * 1000,
+    maxBitrate: 20 * 1000 * 1000,
     maxFramerate: 30,
     scaleResolutionDownBy: 1.0,
     degradationPreference: RTCDegradationPreference.MAINTAIN_RESOLUTION,
@@ -43,7 +43,7 @@ enum VideoQuality {
   final double scaleResolutionDownBy;
   final RTCDegradationPreference degradationPreference;
 
-  static VideoQuality fromCode(String? code) => switch (code) {
+  static VideoQuality fromCode(Object? code) => switch (code) {
     'saver' => VideoQuality.saver,
     'high' => VideoQuality.high,
     _ => VideoQuality.auto,

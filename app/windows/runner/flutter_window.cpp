@@ -10,6 +10,7 @@ namespace {
 
 constexpr UINT kTrayIconMessage = WM_APP + 1;
 constexpr UINT kShowExistingMessage = WM_APP + 2;
+constexpr UINT kQuitMessage = WM_APP + 3;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kMenuOpenId = 1;
 constexpr UINT kMenuDisconnectId = 2;
@@ -118,14 +119,12 @@ void FlutterWindow::SetupDesktopChannels() {
         } else if (method == "show") {
           RestoreAndFocus();
           result->Success();
-        } else if (method == "hide") {
-          ShowWindow(GetHandle(), SW_HIDE);
-          result->Success();
         } else if (method == "quit") {
+          // Fuera de esta llamada: destruir la ventana destruye también el
+          // motor que todavía espera la respuesta.
           hide_on_close_ = false;
-          RemoveTrayIcon();
-          DestroyWindow(GetHandle());
           result->Success();
+          PostMessageW(GetHandle(), kQuitMessage, 0, 0);
         } else {
           result->NotImplemented();
         }
@@ -302,6 +301,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         return 0;
       }
       break;
+    case kQuitMessage:
+      DestroyWindow(hwnd);
+      return 0;
     case kShowExistingMessage:
       RestoreAndFocus();
       return 0;

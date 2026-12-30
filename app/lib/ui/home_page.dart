@@ -658,7 +658,16 @@ class _SettingsDialogState extends State<_SettingsDialog> {
                   ? null
                   : (v) async {
                       setState(() => _autostart = v);
-                      await Autostart.setEnabled(v);
+                      try {
+                        await Autostart.setEnabled(v);
+                      } catch (e) {
+                        debugPrint('Arranque automático: $e');
+                        if (!mounted) return;
+                        setState(() {
+                          _autostart = !v;
+                          _error = 'No se pudo cambiar el arranque automático.';
+                        });
+                      }
                     },
               title: const Text('Abrir al iniciar sesión'),
               subtitle: const Text(

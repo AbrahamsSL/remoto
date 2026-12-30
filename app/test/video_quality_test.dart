@@ -4,8 +4,14 @@ import 'package:remoto/core/video_quality.dart';
 
 void main() {
   test('modo ahorro reduce tope de bitrate, cuadros por segundo y escala', () {
-    expect(VideoQuality.saver.maxBitrate, lessThan(VideoQuality.auto.maxBitrate));
-    expect(VideoQuality.auto.maxBitrate, lessThan(VideoQuality.high.maxBitrate));
+    expect(
+      VideoQuality.saver.maxBitrate,
+      lessThan(VideoQuality.auto.maxBitrate),
+    );
+    expect(
+      VideoQuality.auto.maxBitrate,
+      lessThan(VideoQuality.high.maxBitrate),
+    );
     expect(
       VideoQuality.saver.maxFramerate,
       lessThan(VideoQuality.auto.maxFramerate),
