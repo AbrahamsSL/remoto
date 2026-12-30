@@ -402,21 +402,24 @@ class _ViewerPageState extends State<ViewerPage>
       return ClipRect(
         child: Stack(
           children: [
-            // Recibe lo que escribe el teclado en pantalla.
+            // Recibe lo que escribe el teclado en pantalla. Con tamaño real:
+            // si mide casi cero, el navegador pierde el cursor tras cada letra.
             SizedBox(
-              width: 1,
-              height: 1,
+              width: 200,
+              height: 60,
               child: Opacity(
                 opacity: 0,
-                child: ExcludeSemantics(
-                  child: TextField(
-                    controller: _typing,
-                    focusNode: _typingFocus,
-                    onChanged: _onTyped,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    maxLines: null,
-                    keyboardType: TextInputType.multiline,
+                child: IgnorePointer(
+                  child: ExcludeSemantics(
+                    child: TextField(
+                      controller: _typing,
+                      focusNode: _typingFocus,
+                      onChanged: _onTyped,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      maxLines: null,
+                      keyboardType: TextInputType.multiline,
+                    ),
                   ),
                 ),
               ),
