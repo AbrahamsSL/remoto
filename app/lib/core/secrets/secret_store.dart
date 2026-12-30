@@ -1,0 +1,34 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+
+import 'keyring_stub.dart' if (dart.library.ffi) 'keyring_linux.dart';
+
+/// Almacén seguro del sistema. Ambas operaciones lanzan una excepción si no
+/// está disponible.
+abstract interface class SecretStore {
+  Future<String?> read(String key);
+  Future<void> write(String key, String value);
+
+  /// Keystore en Android, Credenciales en Windows, llavero en Apple y Secret
+  /// Service (GNOME Keyring, KWallet) en Linux.
+  static SecretStore platform() =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.linux
+      ? createKeyring()
+      : const _PluginStore();
+}
+
+class _PluginStore implements SecretStore {
+  const _PluginStore();
+
+  static const _storage = FlutterSecureStorage(
+    // El llavero clásico no exige firmar la app con un equipo de Apple.
+    mOptions: MacOsOptions(usesDataProtectionKeychain: false),
+  );
+
+  @override
+  Future<String?> read(String key) => _storage.read(key: key);
+
+  @override
+  Future<void> write(String key, String value) =>
+      _storage.write(key: key, value: value);
+}
