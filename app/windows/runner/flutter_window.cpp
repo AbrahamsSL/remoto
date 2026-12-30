@@ -9,6 +9,7 @@
 namespace {
 
 constexpr UINT kTrayIconMessage = WM_APP + 1;
+constexpr UINT kShowExistingMessage = WM_APP + 2;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kMenuOpenId = 1;
 constexpr UINT kMenuDisconnectId = 2;
@@ -239,6 +240,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         return 0;
       }
       break;
+    case kShowExistingMessage:
+      RestoreAndFocus();
+      return 0;
     case kTrayIconMessage:
       if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK) {
         RestoreAndFocus();
