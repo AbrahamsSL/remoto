@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="control_description">Permite que los equipos que autorices en Remoto toquen y escriban en este dispositivo. Solo actúa mientras hay una conexión activa.</string>
+</resources>

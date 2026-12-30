@@ -1,0 +1,312 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:remoto_protocol/remoto_protocol.dart';
+
+import '../core/audio_check.dart';
+import '../core/signaling.dart';
+
+enum ViewerPhase { connecting, waiting, connected, ended }
+
+class RemoteInfo {
+  RemoteInfo(Json j)
+    : name = '${j['name']}',
+      os = '${j['os']}',
+      problem = j['problem'] as String?,
+      monitor = '${j['monitor']}',
+      monitors = [
+        for (final m in j['monitors'] as List)
+          (id: '${(m as Map)['id']}', name: '${m['name']}'),
+      ];
+
+  final String name, os, monitor;
+
+  /// Por qué solo se puede mirar, si es el caso.
+  final String? problem;
+  final List<({String id, String name})> monitors;
+}
+
+/// Una conexión desde este equipo hacia otro.
+class ViewerSession extends ChangeNotifier {
+  ViewerSession({
+    required this.serverUrl,
+    required this.deviceId,
+    required this.accessKey,
+    required this.myName,
+  }) {
+    unawaited(_run());
+  }
+
+  final String serverUrl, deviceId, accessKey, myName;
+
+  final renderer = RTCVideoRenderer();
+  ViewerPhase phase = ViewerPhase.connecting;
+  String? error;
+  RemoteInfo? info;
+
+  /// Se llama al recibir el portapapeles del otro equipo.
+  void Function(String text)? onClipboard;
+
+  final _nonce = randomHex(16);
+  Uint8List? _key;
+  String? _hostNonce, _sid;
+  Signaling? _signaling;
+  RTCPeerConnection? _pc;
+  RTCDataChannel? _channel;
+  final _candidates = <RTCIceCandidate>[];
+  final _localCandidates = <RTCIceCandidate>[];
+  bool _remoteSet = false, _offerSent = false, _disposed = false;
+  Timer? _timeout, _dropTimer;
+
+  static const _errors = {
+    'offline':
+        'Ese equipo no está disponible. Revisa el ID y que Remoto esté abierto '
+        'y compartiendo allá.',
+    'key': 'La clave de acceso no es correcta.',
+    'denied': 'El otro equipo rechazó la conexión o ya está en uso.',
+    'busy': 'El otro equipo tiene demasiados intentos en curso.',
+    'rate': 'Demasiados intentos seguidos. Espera un minuto.',
+    'capture':
+        'El otro equipo no pudo mostrar su pantalla. Revisa allá el permiso de '
+        'grabación de pantalla.',
+    'audio':
+        'El otro equipo (Linux) no tiene un servicio de audio activo, y sin él '
+        'no se puede compartir. Instala allá PipeWire o PulseAudio.',
+  };
+
+  Future<void> _run() async {
+    try {
+      if (!audioAvailable) {
+        return _end(
+          'Este equipo no tiene un servicio de audio activo y Remoto lo '
+          'necesita. Instala PipeWire o PulseAudio.',
+        );
+      }
+      await renderer.initialize();
+      _key = await compute(deriveSessionKey, (accessKey, deviceId));
+      if (_disposed) return;
+      final s = await Signaling.connect(serverUrl);
+      if (_disposed) return s.close();
+      _signaling = s;
+      _timeout = Timer(const Duration(seconds: 30), () {
+        _end('El otro equipo no respondió a tiempo.');
+      });
+      s.send({'t': 'join', 'id': deviceId});
+      await for (final m in s.messages) {
+        await _onMessage(m);
+      }
+      if (phase != ViewerPhase.connected) {
+        _end('Se perdió la conexión con el servidor.');
+      }
+    } catch (e) {
+      debugPrint('Error al conectar: $e');
+      _end(
+        _signaling == null
+            ? 'No se pudo llegar al servidor $serverUrl.'
+            : 'No se pudo establecer la conexión.',
+      );
+    }
+  }
+
+  Future<void> _onMessage(Json m) async {
+    if (phase == ViewerPhase.ended) return;
+    switch (m['t']) {
+      case 'joined':
+        _sid = m['sid'] as String;
+      case 'error':
+        _end(_errors[m['code']] ?? 'El servidor rechazó la conexión.');
+      case 'end':
+        if (phase != ViewerPhase.connected) {
+          _end('El otro equipo cerró la conexión.');
+        }
+      case 'signal' when m['sid'] == _sid && m['data'] is Json:
+        await _onSignal(m['data'] as Json);
+    }
+  }
+
+  Future<void> _onSignal(Json m) async {
+    switch (m['k']) {
+      case 'hello' when _hostNonce == null && isNonce(m['nonce']):
+        _hostNonce = m['nonce'] as String;
+        await _offer();
+      case 'wait':
+        _timeout?.cancel();
+        _timeout = Timer(const Duration(seconds: 70), () {
+          _end('Nadie aceptó la conexión en el otro equipo.');
+        });
+        phase = ViewerPhase.waiting;
+        notifyListeners();
+      case 'fail':
+        _end(_errors[m['code']] ?? 'El otro equipo no pudo conectarse.');
+      case 'answer' when !_remoteSet && _pc != null:
+        final sdp = m['sdp'];
+        if (sdp is! String || !sameMac(_sign(Role.host, sdp), m['mac'])) {
+          return _end(
+            'No se pudo comprobar la identidad del otro equipo. La conexión se '
+            'canceló por seguridad.',
+          );
+        }
+        _timeout?.cancel();
+        _timeout = Timer(const Duration(seconds: 25), () {
+          _end(
+            'Las redes de ambos equipos no permiten una conexión directa. El '
+            'servidor necesita TURN configurado.',
+          );
+        });
+        await _pc!.setRemoteDescription(RTCSessionDescription(sdp, 'answer'));
+        _remoteSet = true;
+        for (final c in _candidates) {
+          await _pc!.addCandidate(c);
+        }
+      case 'ice' when m['c'] is Json:
+        final c = m['c'] as Json;
+        final candidate = RTCIceCandidate(
+          c['candidate'] as String?,
+          c['sdpMid'] as String?,
+          c['sdpMLineIndex'] as int?,
+        );
+        _remoteSet
+            ? await _pc?.addCandidate(candidate)
+            : _candidates.add(candidate);
+    }
+  }
+
+  String _sign(Role role, String text) => signSdp(
+    key: _key!,
+    role: role,
+    deviceId: deviceId,
+    hostNonce: _hostNonce!,
+    viewerNonce: _nonce,
+    sdp: text,
+  );
+
+  Future<void> _offer() async {
+    final signaling = _signaling!, sid = _sid!;
+    final pc = _pc = await createPeerConnection({
+      'iceServers': signaling.iceServers,
+      'sdpSemantics': 'unified-plan',
+    });
+    pc.onIceCandidate = (c) => _offerSent
+        ? signaling.signal(sid, {'k': 'ice', 'c': c.toMap()})
+        : _localCandidates.add(c);
+    pc.onTrack = (e) {
+      if (e.track.kind == 'video' && e.streams.isNotEmpty) {
+        renderer.srcObject = e.streams.first;
+      }
+    };
+    pc.onConnectionState = _onConnectionState;
+    final channel = _channel = await pc.createDataChannel(
+      'control',
+      RTCDataChannelInit(),
+    );
+    channel.onMessage = (m) {
+      if (!m.isBinary) _onControl(jsonDecode(m.text) as Json);
+    };
+    channel.onDataChannelState = (s) {
+      if (s == RTCDataChannelState.RTCDataChannelClosed) {
+        _end('El otro equipo cerró la conexión.');
+      }
+    };
+    await pc.addTransceiver(
+      kind: RTCRtpMediaType.RTCRtpMediaTypeVideo,
+      init: RTCRtpTransceiverInit(direction: TransceiverDirection.RecvOnly),
+    );
+    final offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    signaling.signal(sid, {
+      'k': 'offer',
+      'sdp': offer.sdp,
+      'name': myName,
+      'nonce': _nonce,
+      'mac': _sign(Role.viewer, '${offer.sdp}\n$myName'),
+    });
+    _offerSent = true;
+    for (final c in _localCandidates) {
+      signaling.signal(sid, {'k': 'ice', 'c': c.toMap()});
+    }
+  }
+
+  void _onConnectionState(RTCPeerConnectionState s) {
+    _dropTimer?.cancel();
+    switch (s) {
+      case RTCPeerConnectionState.RTCPeerConnectionStateConnected:
+        _timeout?.cancel();
+        if (phase == ViewerPhase.ended) return;
+        phase = ViewerPhase.connected;
+        notifyListeners();
+      case RTCPeerConnectionState.RTCPeerConnectionStateDisconnected:
+        _dropTimer = Timer(const Duration(seconds: 10), () {
+          _end('Se perdió la conexión.');
+        });
+      case RTCPeerConnectionState.RTCPeerConnectionStateFailed:
+        _end('Se perdió la conexión.');
+      default:
+    }
+  }
+
+  void _onControl(Json m) {
+    switch (m['t']) {
+      case 'info':
+        info = RemoteInfo(m);
+        notifyListeners();
+      case 'clip' when m['s'] is String:
+        onClipboard?.call(m['s'] as String);
+    }
+  }
+
+  void send(Json m) {
+    final c = _channel;
+    if (c?.state != RTCDataChannelState.RTCDataChannelOpen) return;
+    c!.send(RTCDataChannelMessage(jsonEncode(m))).ignore();
+  }
+
+  Future<bool> sendClipboard() async {
+    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+    if (text == null || text.isEmpty || text.length > 50000) return false;
+    send({'t': 'clip', 's': text});
+    return true;
+  }
+
+  void _end(String message) {
+    if (phase == ViewerPhase.ended || _disposed) return;
+    phase = ViewerPhase.ended;
+    error = message;
+    notifyListeners();
+    unawaited(_cleanup());
+  }
+
+  Future<void> _cleanup() async {
+    _timeout?.cancel();
+    _dropTimer?.cancel();
+    final sid = _sid;
+    if (sid != null) _signaling?.end(sid);
+    _signaling?.close();
+    final pc = _pc;
+    _pc = null;
+    try {
+      await _channel?.close();
+      await pc?.close();
+      await pc?.dispose();
+    } catch (e) {
+      debugPrint('Al cerrar: $e');
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    unawaited(() async {
+      if (phase != ViewerPhase.ended) await _cleanup();
+      try {
+        renderer.srcObject = null;
+        await renderer.dispose();
+      } catch (_) {
+        // Se cerró antes de terminar de iniciar.
+      }
+    }());
+    super.dispose();
+  }
+}

@@ -1,0 +1,341 @@
+/// Servidor de encuentro: presenta a dos equipos y retransmite sus mensajes de
+/// negociación. El video y el control viajan directo entre ellos, cifrados.
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:remoto_protocol/remoto_protocol.dart';
+
+const _maxMessage = 64 * 1024;
+const _maxSessionsPerHost = 5;
+
+class ServerConfig {
+  const ServerConfig({
+    this.port = 8080,
+    this.webRoot,
+    this.trustProxy = false,
+    this.stunUrls = const ['stun:stun.l.google.com:19302'],
+    this.turnUrls = const [],
+    this.turnSecret,
+    this.joinsPerMinute = 20,
+    this.connectionsPerIp = 50,
+  });
+
+  factory ServerConfig.fromEnv(Map<String, String> env) {
+    List<String>? list(String k) => env[k]
+        ?.split(',')
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty)
+        .toList();
+    final turn = list('TURN_URLS') ?? const <String>[];
+    final secret = env['TURN_SECRET'] ?? '';
+    if (turn.isNotEmpty && secret.isEmpty) {
+      throw ArgumentError('TURN_URLS necesita TURN_SECRET');
+    }
+    return ServerConfig(
+      port: int.parse(env['PORT'] ?? '8080'),
+      webRoot: env['WEB_ROOT'],
+      trustProxy: env['TRUST_PROXY'] == '1',
+      stunUrls: list('STUN_URLS') ?? const ['stun:stun.l.google.com:19302'],
+      turnUrls: turn,
+      turnSecret: secret.isEmpty ? null : secret,
+    );
+  }
+
+  final int port;
+  final String? webRoot;
+
+  /// Usar X-Forwarded-For. Solo si hay un proxy propio delante.
+  final bool trustProxy;
+  final List<String> stunUrls;
+  final List<String> turnUrls;
+  final String? turnSecret;
+  final int joinsPerMinute;
+  final int connectionsPerIp;
+
+  List<Map<String, Object>> iceServers(DateTime now) {
+    final secret = turnSecret;
+    return [
+      if (stunUrls.isNotEmpty) {'urls': stunUrls},
+      if (secret != null && turnUrls.isNotEmpty) _turn(secret, now),
+    ];
+  }
+
+  // Credenciales temporales de coturn (use-auth-secret): válidas 12 horas.
+  Map<String, Object> _turn(String secret, DateTime now) {
+    final user = '${now.millisecondsSinceEpoch ~/ 1000 + 12 * 3600}:remoto';
+    final mac = Hmac(sha1, utf8.encode(secret)).convert(utf8.encode(user));
+    return {
+      'urls': turnUrls,
+      'username': user,
+      'credential': base64.encode(mac.bytes),
+    };
+  }
+}
+
+class _Session {
+  _Session(this.id, this.host, this.viewer);
+  final String id;
+  final _Conn host, viewer;
+}
+
+class _Conn {
+  _Conn(this.socket, this.ip);
+  final WebSocket socket;
+  final String ip;
+  String? hostId;
+  final sessions = <String, _Session>{};
+
+  bool _closed = false;
+
+  void send(Map<String, Object?> m) {
+    if (_closed || socket.readyState != WebSocket.open) return;
+    try {
+      socket.add(jsonEncode(m));
+    } on StateError {
+      // readyState puede seguir "open" con el envío ya cerrado.
+      _closed = true;
+    }
+  }
+
+  void close(int code, [String? reason]) {
+    _closed = true;
+    unawaited(socket.close(code, reason));
+  }
+}
+
+class RemotoServer {
+  RemotoServer._(this.config, this._http);
+
+  final ServerConfig config;
+  final HttpServer _http;
+  final _hosts = <String, _Conn>{};
+  final _connsByIp = <String, int>{};
+  final _joins = <String, List<DateTime>>{};
+  final _open = <_Conn>{};
+  late final Timer _sweeper;
+
+  int get port => _http.port;
+
+  static Future<RemotoServer> start(
+    ServerConfig config, {
+    InternetAddress? address,
+  }) async {
+    final http = await HttpServer.bind(
+      address ?? InternetAddress.anyIPv4,
+      config.port,
+    );
+    final server = RemotoServer._(config, http);
+    server._sweeper = Timer.periodic(
+      const Duration(minutes: 1),
+      (_) => server._sweep(),
+    );
+    http.listen((r) => unawaited(server._handle(r)));
+    return server;
+  }
+
+  Future<void> stop() async {
+    _sweeper.cancel();
+    for (final c in _open.toList()) {
+      c.close(WebSocketStatus.goingAway);
+    }
+    await _http.close(force: true);
+  }
+
+  void _sweep() {
+    final limit = DateTime.now().subtract(const Duration(minutes: 1));
+    _joins.removeWhere((_, times) => times.every((t) => t.isBefore(limit)));
+  }
+
+  String _ipOf(HttpRequest r) {
+    if (config.trustProxy) {
+      // El último valor lo agrega nuestro proxy; los anteriores los pudo
+      // inventar el cliente.
+      final fwd = r.headers['x-forwarded-for']?.last.split(',').last.trim();
+      if (fwd != null && fwd.isNotEmpty) return fwd;
+    }
+    return r.connectionInfo?.remoteAddress.address ?? '?';
+  }
+
+  Future<void> _handle(HttpRequest r) async {
+    try {
+      switch (r.uri.path) {
+        case '/ws' when WebSocketTransformer.isUpgradeRequest(r):
+          await _accept(r);
+        case '/health':
+          r.response.write('ok');
+          await r.response.close();
+        default:
+          await _static(r);
+      }
+    } catch (e) {
+      stderr.writeln('Error atendiendo ${r.uri.path}: $e');
+      try {
+        r.response.statusCode = 500;
+        await r.response.close();
+      } catch (_) {
+        // La respuesta ya había comenzado o el cliente se fue.
+      }
+    }
+  }
+
+  Future<void> _accept(HttpRequest r) async {
+    final ip = _ipOf(r);
+    if ((_connsByIp[ip] ?? 0) >= config.connectionsPerIp) {
+      r.response.statusCode = HttpStatus.tooManyRequests;
+      await r.response.close();
+      return;
+    }
+    _connsByIp[ip] = (_connsByIp[ip] ?? 0) + 1;
+    final WebSocket socket;
+    try {
+      socket = await WebSocketTransformer.upgrade(r);
+    } catch (_) {
+      _releaseIp(ip);
+      rethrow;
+    }
+    socket.pingInterval = const Duration(seconds: 20);
+    final conn = _Conn(socket, ip);
+    _open.add(conn);
+    conn.send({'t': 'ice', 'servers': config.iceServers(DateTime.now())});
+    socket.listen(
+      (data) => _onData(conn, data),
+      onDone: () => _drop(conn),
+      onError: (_) {},
+      cancelOnError: false,
+    );
+  }
+
+  void _releaseIp(String ip) {
+    final n = (_connsByIp[ip] ?? 1) - 1;
+    n <= 0 ? _connsByIp.remove(ip) : _connsByIp[ip] = n;
+  }
+
+  void _onData(_Conn c, Object? data) {
+    if (data is! String || data.length > _maxMessage) {
+      c.close(WebSocketStatus.messageTooBig);
+      return;
+    }
+    final Object? m;
+    try {
+      m = jsonDecode(data);
+    } on FormatException {
+      c.close(WebSocketStatus.unsupportedData);
+      return;
+    }
+    if (m is! Map) return;
+    switch (m) {
+      case {'t': 'host', 'secret': final String secret}
+          when secret.length >= 32 && secret.length <= 128:
+        _registerHost(c, secret);
+      case {'t': 'join', 'id': final String id}:
+        _join(c, id);
+      case {'t': 'signal', 'sid': final String sid, 'data': final Map data}:
+        final s = c.sessions[sid];
+        if (s == null) return;
+        final other = identical(s.host, c) ? s.viewer : s.host;
+        other.send({'t': 'signal', 'sid': sid, 'data': data});
+      case {'t': 'end', 'sid': final String sid}:
+        final s = c.sessions[sid];
+        if (s != null) _end(s, c);
+    }
+  }
+
+  void _registerHost(_Conn c, String secret) {
+    if (c.hostId != null) return;
+    final id = deviceIdFromSecret(secret);
+    final old = _hosts[id];
+    _hosts[id] = c;
+    c.hostId = id;
+    // Mismo equipo que se reconectó: la conexión anterior ya no sirve.
+    if (old != null) {
+      old.close(4001, 'replaced');
+    }
+    c.send({'t': 'registered', 'id': id});
+  }
+
+  void _join(_Conn c, String id) {
+    final now = DateTime.now();
+    final recent = _joins.putIfAbsent(c.ip, () => [])
+      ..removeWhere((t) => now.difference(t) > const Duration(minutes: 1));
+    if (recent.length >= config.joinsPerMinute) {
+      c.send({'t': 'error', 'code': 'rate'});
+      return;
+    }
+    recent.add(now);
+    final host = _hosts[id];
+    if (host == null) {
+      c.send({'t': 'error', 'code': 'offline'});
+      return;
+    }
+    if (host.sessions.length >= _maxSessionsPerHost || c.sessions.isNotEmpty) {
+      c.send({'t': 'error', 'code': 'busy'});
+      return;
+    }
+    final s = _Session(randomHex(16), host, c);
+    host.sessions[s.id] = s;
+    c.sessions[s.id] = s;
+    c.send({'t': 'joined', 'sid': s.id});
+    host.send({'t': 'peer', 'sid': s.id});
+  }
+
+  void _end(_Session s, _Conn by) {
+    s.host.sessions.remove(s.id);
+    s.viewer.sessions.remove(s.id);
+    final other = identical(s.host, by) ? s.viewer : s.host;
+    other.send({'t': 'end', 'sid': s.id});
+  }
+
+  void _drop(_Conn c) {
+    if (!_open.remove(c)) return;
+    _releaseIp(c.ip);
+    if (identical(_hosts[c.hostId], c)) _hosts.remove(c.hostId);
+    for (final s in c.sessions.values.toList()) {
+      _end(s, c);
+    }
+  }
+
+  static const _types = {
+    'html': 'text/html; charset=utf-8',
+    'js': 'text/javascript; charset=utf-8',
+    'mjs': 'text/javascript; charset=utf-8',
+    'json': 'application/json',
+    'wasm': 'application/wasm',
+    'css': 'text/css; charset=utf-8',
+    'png': 'image/png',
+    'ico': 'image/x-icon',
+    'svg': 'image/svg+xml',
+    'ttf': 'font/ttf',
+    'otf': 'font/otf',
+    'woff2': 'font/woff2',
+  };
+
+  Future<void> _static(HttpRequest r) async {
+    final root = config.webRoot;
+    final res = r.response;
+    if (root == null || (r.method != 'GET' && r.method != 'HEAD')) {
+      res.statusCode = HttpStatus.notFound;
+      return res.close();
+    }
+    final rootPath = Directory(root).resolveSymbolicLinksSync();
+    var file = File('$rootPath${Uri.decodeComponent(r.uri.path)}');
+    if (r.uri.path.endsWith('/')) file = File('${file.path}index.html');
+    if (!file.existsSync() ||
+        !file.resolveSymbolicLinksSync().startsWith('$rootPath/')) {
+      res.statusCode = HttpStatus.notFound;
+      return res.close();
+    }
+    final ext = file.path.split('.').last;
+    res.headers
+      ..set('content-type', _types[ext] ?? 'application/octet-stream')
+      ..set('x-content-type-options', 'nosniff')
+      ..set('x-frame-options', 'DENY')
+      ..set('cache-control', 'no-cache')
+      ..contentLength = file.lengthSync();
+    if (r.method == 'GET') await res.addStream(file.openRead());
+    return res.close();
+  }
+}

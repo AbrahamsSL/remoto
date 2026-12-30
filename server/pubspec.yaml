@@ -1,0 +1,12 @@
+name: remoto_server
+description: Servidor de encuentro (señalización) de Remoto.
+publish_to: none
+environment:
+  sdk: ^3.8.0
+dependencies:
+  crypto: ^3.0.6
+  remoto_protocol:
+    path: ../protocol
+dev_dependencies:
+  lints: ^6.0.0
+  test: ^1.25.0
