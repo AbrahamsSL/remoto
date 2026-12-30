@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:remoto_protocol/remoto_protocol.dart';
 
+import '../core/app_version.dart';
 import '../core/settings.dart';
 import '../core/signaling.dart';
 import '../host/host_service.dart';
@@ -584,6 +585,7 @@ class _SettingsDialog extends StatefulWidget {
 class _SettingsDialogState extends State<_SettingsDialog> {
   late final _server = TextEditingController(text: widget.settings.serverUrl);
   late final _name = TextEditingController(text: widget.settings.deviceName);
+  late final Future<String> _version = readAppVersion();
   String? _error;
 
   @override
@@ -631,6 +633,23 @@ class _SettingsDialogState extends State<_SettingsDialog> {
               labelText: 'Nombre de este equipo',
               border: OutlineInputBorder(),
             ),
+          ),
+          const SizedBox(height: 16),
+          FutureBuilder<String>(
+            future: _version,
+            builder: (context, snap) {
+              final text = snap.data;
+              if (text == null || text.isEmpty) return const SizedBox.shrink();
+              return Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  'Versión $text',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              );
+            },
           ),
         ],
       ),

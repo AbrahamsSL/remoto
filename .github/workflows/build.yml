@@ -55,7 +55,8 @@ jobs:
           (umask 077; printf %s "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/remoto.p12")
           echo "REMOTO_KEYSTORE=$RUNNER_TEMP/remoto.p12" >> "$GITHUB_ENV"
       # Servidor por defecto de la app: variable REMOTO_SERVER del repositorio.
-      - run: cd app && flutter build ${{ matrix.build }} --release --dart-define=REMOTO_SERVER=${{ vars.REMOTO_SERVER }}
+      # Cada compilación usa github.run_number como build-number (versionCode).
+      - run: cd app && flutter build ${{ matrix.build }} --release --build-number=${{ github.run_number }} --dart-define=REMOTO_SERVER=${{ vars.REMOTO_SERVER }}
         env:
           REMOTO_KEYSTORE_PASSWORD: ${{ matrix.name == 'android' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
       # Con otra firma, Android no dejaría actualizar la app.
