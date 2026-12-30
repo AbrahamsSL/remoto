@@ -22,6 +22,9 @@ class _PluginStore implements SecretStore {
   const _PluginStore();
 
   static const _storage = FlutterSecureStorage(
+    // Por defecto, ante cualquier error al leer borra todo sin avisar: se
+    // perderían la identidad y los emparejamientos por una falla pasajera.
+    aOptions: AndroidOptions(resetOnError: false),
     // El llavero clásico no exige firmar la app con un equipo de Apple.
     mOptions: MacOsOptions(usesDataProtectionKeychain: false),
   );

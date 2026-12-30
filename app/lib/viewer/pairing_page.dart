@@ -94,6 +94,7 @@ class _PairingPageState extends State<PairingPage> {
     s.send({'t': 'join', 'id': code.deviceId});
     String? sid;
     ViewerAuth? auth;
+    var revealed = false;
     await for (final m in s.messages) {
       if (!mounted) return null;
       if (m['t'] == 'error') {
@@ -112,19 +113,19 @@ class _PairingPageState extends State<PairingPage> {
             hostNonce: data['nonce'] as String,
             name: settings.deviceName,
           );
-          s.signal(sid!, {'k': 'pair', ...await auth.pairMessage(code.secret)});
-        case 'wait' when auth != null && mounted:
-          final number = comparisonCode(
-            code.hostKey,
-            settings.signer.publicKey,
-            auth.nonce,
-          );
+          s.signal(sid!, {'k': 'commit', ...auth.commitMessage(code.secret)});
+        case 'reveal' when auth != null && !revealed && isNonce(data['nonce']):
+          revealed = true;
+          final reveal = await auth.pairMessage(data['nonce'] as String);
+          s.signal(sid!, {'k': 'pair', ...reveal});
+        case 'wait' when auth != null && revealed && mounted:
+          final number = auth.comparison;
           setState(() => _comparison = number);
         case 'fail':
           return data['code'] == 'denied'
               ? 'El computador rechazó el emparejamiento.'
               : ViewerSession.errors[data['code']] ?? 'No se pudo emparejar.';
-        case 'paired' when auth != null:
+        case 'paired' when auth != null && revealed:
           final name = data['name'];
           if (name is! String ||
               !await auth.verifyReply(

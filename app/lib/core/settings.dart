@@ -275,21 +275,18 @@ class Settings extends ChangeNotifier {
   /// que siempre se pueden escribir, para que una revocación nunca se pierda.
   List<String> get _revoked => _prefs.getStringList('revoked') ?? const [];
 
-  Future<void> addPaired(PairedDevice d) async {
-    final before = paired;
+  Future<void> addPaired(PairedDevice d) => _inTurn(() async {
     paired = [d, ...paired.where((e) => e.publicKey != d.publicKey)];
     try {
       await _savePaired();
     } catch (_) {
-      // Sin guardar no hay alta: no dejarlo autorizado solo en memoria.
-      paired = [
-        for (final e in before)
-          if (e.publicKey != d.publicKey) e,
-      ];
+      // Sin guardar no hay alta: no dejarlo autorizado solo en memoria. Se
+      // quita solo este, porque otro pudo revocarse mientras se guardaba.
+      paired = paired.where((e) => e.publicKey != d.publicKey).toList();
       notifyListeners();
       rethrow;
     }
-  }
+  });
 
   /// Rige de inmediato, y también tras reiniciar aunque el almacén falle.
   Future<void> revoke(String publicKey) async {
@@ -297,16 +294,30 @@ class Settings extends ChangeNotifier {
     notifyListeners();
     await _prefs.setStringList('revoked', {..._revoked, publicKey}.toList());
     try {
-      await _savePaired();
+      await _inTurn(_savePaired);
     } catch (e) {
       debugPrint('La revocación quedó anotada en las preferencias: $e');
     }
   }
 
+  Future<void> _turn = Future.value();
+
+  /// Los cambios a [paired] se guardan de a uno. A la vez, una lista antigua
+  /// podría escribirse al final y devolverle el acceso a un revocado.
+  Future<void> _inTurn(Future<void> Function() action) {
+    final done = _turn.then((_) => action());
+    _turn = done.catchError((_) {});
+    return done;
+  }
+
   Future<void> _savePaired() async {
-    await _write('paired', jsonEncode([for (final d in paired) d.toJson()]));
-    // La lista guardada ya refleja todo lo revocado.
-    await _prefs.remove('revoked');
+    final saved = paired;
+    await _write('paired', jsonEncode([for (final d in saved) d.toJson()]));
+    // Sigue pendiente solo lo que se revocó mientras se escribía esta lista.
+    await _prefs.setStringList('revoked', [
+      for (final k in _revoked)
+        if (saved.any((d) => d.publicKey == k) && !isPaired(k)) k,
+    ]);
     notifyListeners();
   }
 }

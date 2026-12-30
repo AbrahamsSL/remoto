@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'core/settings.dart';
@@ -14,7 +15,7 @@ Future<void> _start() async {
     final settings = await Settings.load();
     runApp(RemotoApp(settings: settings, host: HostService(settings)));
   } on SecretsUnavailable {
-    runApp(const _LockedApp());
+    runApp(const LockedApp());
   }
 }
 
@@ -42,28 +43,38 @@ class RemotoApp extends StatelessWidget {
 }
 
 /// El almacén seguro tiene la identidad de este equipo, pero está cerrado.
-class _LockedApp extends StatelessWidget {
-  const _LockedApp();
+class LockedApp extends StatelessWidget {
+  const LockedApp({super.key});
+
+  // En el teléfono no hay nada que desbloquear a mano. Si la llave del sistema
+  // se perdió, empezar de nuevo es decisión del usuario, no de la app.
+  static String get _help => switch (defaultTargetPlatform) {
+    TargetPlatform.android =>
+      'Reinicia el teléfono y reintenta. Si sigue igual, borra los datos de '
+          'Remoto en los ajustes de Android y vuelve a emparejar tus equipos.',
+    TargetPlatform.iOS => 'Reinicia el dispositivo y reintenta.',
+    _ => 'Desbloquéalo y reintenta.',
+  };
 
   @override
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
     theme: RemotoApp._theme(Brightness.light),
     darkTheme: RemotoApp._theme(Brightness.dark),
-    home: const Scaffold(
+    home: Scaffold(
       body: Center(
         child: Padding(
-          padding: EdgeInsets.all(24),
+          padding: const EdgeInsets.all(24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
                 'No se pudo abrir el almacén seguro del sistema, donde está la '
-                'identidad de este equipo. Desbloquéalo y reintenta.',
+                'identidad de este equipo. $_help',
                 textAlign: TextAlign.center,
               ),
-              SizedBox(height: 16),
-              FilledButton(onPressed: _start, child: Text('Reintentar')),
+              const SizedBox(height: 16),
+              const FilledButton(onPressed: _start, child: Text('Reintentar')),
             ],
           ),
         ),

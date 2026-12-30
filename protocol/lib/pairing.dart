@@ -123,11 +123,36 @@ String transcript({
 String _proof(List<int> secret, String message) =>
     hash.Hmac(hash.sha256, secret).convert(utf8.encode(message)).toString();
 
+/// Compromiso del celular con su llave y su nonce, antes de mostrarlos.
+String _commitment(String viewerKey, String viewerNonce) => hash.sha256
+    .convert(utf8.encode('remoto-compromiso\n$viewerKey\n$viewerNonce'))
+    .toString();
+
+String _commitText(
+  String deviceId,
+  String hostKey,
+  String hostNonce,
+  String commit,
+) => 'remoto-compromiso\n$deviceId\n$hostKey\n$hostNonce\n$commit';
+
 /// Número que ambas pantallas muestran al emparejar. Si alguien más alcanzó a
 /// escanear el QR, no coincidirá con el del celular propio.
-String comparisonCode(String hostKey, String viewerKey, String viewerNonce) {
+///
+/// Son solo 6 dígitos, así que nadie debe poder probar valores hasta que
+/// coincidan: el celular se compromete con los suyos antes de conocer
+/// [hostNonce], y el computador elige [hostNonce] antes de conocerlos.
+String comparisonCode({
+  required String hostKey,
+  required String viewerKey,
+  required String viewerNonce,
+  required String hostNonce,
+}) {
   final h = hash.sha256
-      .convert(utf8.encode('remoto-codigo\n$hostKey\n$viewerKey\n$viewerNonce'))
+      .convert(
+        utf8.encode(
+          'remoto-codigo-v2\n$hostKey\n$viewerKey\n$viewerNonce\n$hostNonce',
+        ),
+      )
       .bytes;
   final n = (h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) % 1000000;
   final s = n.toString().padLeft(6, '0');
@@ -149,7 +174,7 @@ class PairingCode {
     scheme: 'remoto',
     host: 'pair',
     queryParameters: {
-      'v': '1',
+      'v': '2',
       's': server,
       'i': deviceId,
       'k': hostKey,
@@ -170,7 +195,7 @@ class PairingCode {
     }
     final server = Uri.tryParse(q['s'] ?? '');
     final id = parseDeviceId(q['i'] ?? '');
-    if (q['v'] != '1' ||
+    if (q['v'] != '2' ||
         server == null ||
         server.host.isEmpty ||
         !const {'ws', 'wss'}.contains(server.scheme) ||
@@ -235,23 +260,46 @@ class HostChallenge {
   final nonce = randomHex(16);
   bool _answered = false;
 
+  /// Nonce propio del emparejamiento. Se entrega recién en [acceptCommit].
+  final pairNonce = randomHex(16);
+  String? _commit;
+
   static AuthResult _fail(AuthError e) => (viewerKey: null, error: e);
 
-  Future<AuthResult> verifyPair(
+  /// Primer paso para emparejar: el compromiso del celular, con la prueba de
+  /// que leyó el QR. Si devuelve `null`, se le puede entregar [pairNonce].
+  ///
+  /// El QR se gasta aquí y no al revelar. Si no, quien lo tenga podría abrir
+  /// sesiones hasta que una le diera el número que busca.
+  AuthError? acceptCommit(
     Map<String, dynamic> m, {
     required PairingInvite? invite,
-  }) async {
-    if (_answered) return _fail(AuthError.replay);
+  }) {
+    if (_answered) return AuthError.replay;
     _answered = true;
+    final commit = m['commit'];
+    if (commit is! String || commit.length != 64) return AuthError.signature;
+    if (invite == null || !invite.valid) return AuthError.invite;
+    final text = _commitText(deviceId, hostKey, nonce, commit);
+    if (!sameMac(_proof(invite._secret, text), m['proof'])) {
+      return AuthError.invite;
+    }
+    invite._used = true;
+    _commit = commit;
+    return null;
+  }
+
+  /// Segundo paso: el celular revela su llave y su nonce.
+  Future<AuthResult> verifyPair(Map<String, dynamic> m) async {
+    final commit = _commit;
+    if (commit == null) return _fail(AuthError.replay);
+    _commit = null;
     final text = _transcriptOf(m, Purpose.pair, '');
     if (text == null) return _fail(AuthError.signature);
-    if (invite == null || !invite.valid) return _fail(AuthError.invite);
-    if (!sameMac(_proof(invite._secret, text), m['proof'])) {
-      return _fail(AuthError.invite);
-    }
-    // Se gasta antes de cualquier espera: dos intentos a la vez no pasan.
-    invite._used = true;
     final key = m['pub'] as String;
+    if (!sameMac(_commitment(key, m['nonce'] as String), commit)) {
+      return _fail(AuthError.signature);
+    }
     return await verifySignature(key, text, m['sig'])
         ? (viewerKey: key, error: null)
         : _fail(AuthError.signature);
@@ -280,6 +328,8 @@ class HostChallenge {
         : _fail(AuthError.unpaired);
   }
 
+  String _nonceFor(Purpose p) => p == Purpose.pair ? pairNonce : nonce;
+
   String? _transcriptOf(Map<String, dynamic> m, Purpose purpose, String sdp) {
     final pub = m['pub'], viewerNonce = m['nonce'], name = m['name'];
     if (!isPublicKey(pub) || !isNonce(viewerNonce) || name is! String) {
@@ -291,7 +341,7 @@ class HostChallenge {
       deviceId: deviceId,
       hostKey: hostKey,
       viewerKey: pub as String,
-      hostNonce: nonce,
+      hostNonce: _nonceFor(purpose),
       viewerNonce: viewerNonce as String,
       name: name,
       sdp: sdp,
@@ -313,7 +363,7 @@ class HostChallenge {
       deviceId: deviceId,
       hostKey: hostKey,
       viewerKey: viewerKey,
-      hostNonce: nonce,
+      hostNonce: _nonceFor(purpose),
       viewerNonce: viewerNonce,
       name: name,
       sdp: sdp,
@@ -335,13 +385,16 @@ class ViewerAuth {
   final String deviceId, hostKey, hostNonce, name;
   final nonce = randomHex(16);
 
+  /// El que entregó el computador tras recibir el compromiso.
+  String? _pairNonce;
+
   String _text(Purpose p, Role r, String name, String sdp) => transcript(
     purpose: p,
     role: r,
     deviceId: deviceId,
     hostKey: hostKey,
     viewerKey: signer.publicKey,
-    hostNonce: hostNonce,
+    hostNonce: p == Purpose.pair ? _pairNonce! : hostNonce,
     viewerNonce: nonce,
     name: name,
     sdp: sdp,
@@ -354,13 +407,29 @@ class ViewerAuth {
     'sig': sig,
   };
 
-  Future<Map<String, dynamic>> pairMessage(String secret) async {
-    final text = _text(Purpose.pair, Role.viewer, name, '');
-    return {
-      ..._message(await signer.sign(text)),
-      'proof': _proof(_decode(secret, 16)!, text),
-    };
+  Map<String, dynamic> commitMessage(String secret) {
+    final commit = _commitment(signer.publicKey, nonce);
+    final text = _commitText(deviceId, hostKey, hostNonce, commit);
+    return {'commit': commit, 'proof': _proof(_decode(secret, 16)!, text)};
   }
+
+  /// Revela lo comprometido. Una sola vez: con dos respuestas distintas, el
+  /// servidor podría elegir el número.
+  Future<Map<String, dynamic>> pairMessage(String pairNonce) async {
+    if (_pairNonce != null) throw StateError('Ya se reveló');
+    _pairNonce = pairNonce;
+    return _message(
+      await signer.sign(_text(Purpose.pair, Role.viewer, name, '')),
+    );
+  }
+
+  /// Válido después de [pairMessage].
+  String get comparison => comparisonCode(
+    hostKey: hostKey,
+    viewerKey: signer.publicKey,
+    viewerNonce: nonce,
+    hostNonce: _pairNonce!,
+  );
 
   Future<Map<String, dynamic>> connectMessage(String sdp) async => {
     ..._message(

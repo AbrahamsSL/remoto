@@ -52,6 +52,15 @@ class Phone {
     addTearDown(ws.close);
   }
 
+  /// Se compromete y, si el computador lo acepta, revela.
+  Future<Json?> pair(String secret) async {
+    send('commit', auth.commitMessage(secret));
+    final r = await next();
+    if (r['k'] != 'reveal') return r;
+    send('pair', await auth.pairMessage(r['nonce'] as String));
+    return null;
+  }
+
   void send(String kind, Json m) => ws.signal(sid, {'k': kind, ...m});
 }
 
@@ -107,14 +116,11 @@ void main() {
   test('empareja solo tras aceptar, con el mismo número en ambos', () async {
     final invite = host.newInvite();
     final p = await phone();
-    p.send('pair', await p.auth.pairMessage(invite.secret));
+    await p.pair(invite.secret);
     expect((await p.next())['k'], 'wait');
     expect(settings.paired, isEmpty);
     expect(host.pending!.name, 'Celu lar');
-    expect(
-      host.pending!.pairingCode,
-      comparisonCode(settings.signer.publicKey, key.publicKey, p.auth.nonce),
-    );
+    expect(host.pending!.pairingCode, p.auth.comparison);
     host.pending!.answer(true);
     final r = await p.next();
     expect(r['k'], 'paired');
@@ -133,20 +139,19 @@ void main() {
   test('rechazar gasta el QR y no autoriza', () async {
     final invite = host.newInvite();
     var p = await phone();
-    p.send('pair', await p.auth.pairMessage(invite.secret));
+    await p.pair(invite.secret);
     await p.next();
     host.pending!.answer(false);
     expect((await p.next())['code'], 'denied');
     p = await phone();
-    p.send('pair', await p.auth.pairMessage(invite.secret));
-    expect((await p.next())['code'], 'invite');
+    expect((await p.pair(invite.secret))!['code'], 'invite');
     expect(settings.paired, isEmpty);
   });
 
   test('emparejar siempre pregunta, aun con entrada directa', () async {
     await settings.setUnattended(true);
     final p = await phone();
-    p.send('pair', await p.auth.pairMessage(host.newInvite().secret));
+    await p.pair(host.newInvite().secret);
     expect((await p.next())['k'], 'wait');
     expect(host.pending, isNotNull);
   });
