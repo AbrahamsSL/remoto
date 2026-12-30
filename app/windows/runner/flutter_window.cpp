@@ -14,6 +14,42 @@ constexpr UINT kTrayIconId = 1;
 constexpr UINT kMenuOpenId = 1;
 constexpr UINT kMenuDisconnectId = 2;
 constexpr UINT kMenuQuitId = 3;
+constexpr const wchar_t kRunKeyPath[] =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr const wchar_t kRunValueName[] = L"Remoto";
+
+bool IsWindowsAutostartEnabled() {
+  DWORD type = 0;
+  DWORD size = 0;
+  LSTATUS status = RegGetValueW(HKEY_CURRENT_USER, kRunKeyPath, kRunValueName,
+                                RRF_RT_REG_SZ, &type, nullptr, &size);
+  return status == ERROR_SUCCESS && size > sizeof(wchar_t);
+}
+
+bool SetWindowsAutostartEnabled(bool enabled) {
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, nullptr, 0,
+                      KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+    return false;
+  }
+  bool ok = false;
+  if (!enabled) {
+    LSTATUS st = RegDeleteValueW(key, kRunValueName);
+    ok = (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND);
+  } else {
+    wchar_t exe_path[MAX_PATH]{};
+    DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+      std::wstring value = L"\"" + std::wstring(exe_path, len) + L"\"";
+      DWORD bytes = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
+      ok = RegSetValueExW(key, kRunValueName, 0, REG_SZ,
+                          reinterpret_cast<const BYTE*>(value.c_str()),
+                          bytes) == ERROR_SUCCESS;
+    }
+  }
+  RegCloseKey(key);
+  return ok;
+}
 
 std::wstring Utf8ToWide(const std::string& text) {
   if (text.empty()) return std::wstring();
@@ -130,6 +166,31 @@ void FlutterWindow::SetupDesktopChannels() {
           result->NotImplemented();
         }
       });
+
+  autostart_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          messenger, "cl.remoto/autostart", &codec);
+  autostart_channel_->SetMethodCallHandler(
+      [](const auto& call, auto result) {
+        const auto& method = call.method_name();
+        if (method == "isEnabled") {
+          result->Success(
+              flutter::EncodableValue(IsWindowsAutostartEnabled()));
+        } else if (method == "setEnabled") {
+          bool enabled = false;
+          if (const auto* val = std::get_if<bool>(call.arguments())) {
+            enabled = *val;
+          }
+          if (SetWindowsAutostartEnabled(enabled)) {
+            result->Success();
+          } else {
+            result->Error("autostart",
+                          "No se pudo actualizar el arranque automático.");
+          }
+        } else {
+          result->NotImplemented();
+        }
+      });
 }
 
 bool FlutterWindow::AddTrayIcon() {
@@ -212,6 +273,7 @@ void FlutterWindow::OnDestroy() {
   RemoveTrayIcon();
   window_channel_.reset();
   tray_channel_.reset();
+  autostart_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
