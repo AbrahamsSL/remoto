@@ -27,7 +27,8 @@ class PendingRequest {
 
 /// Mantiene este equipo disponible y atiende una conexión a la vez.
 class HostService extends ChangeNotifier {
-  HostService(this.settings, {bool Function()? audioReady})
+  /// [injector] reemplaza al del sistema, para no depender del escritorio.
+  HostService(this.settings, {bool Function()? audioReady, this._injector})
     : audioReady = audioReady ?? (() => audioAvailable) {
     settings.addListener(_onSettings);
     _onSettings();
@@ -41,7 +42,9 @@ class HostService extends ChangeNotifier {
   static bool get supported =>
       !kIsWeb && defaultTargetPlatform != TargetPlatform.iOS;
 
-  late final Injector? injector = supported ? Injector.create(settings) : null;
+  final Injector? _injector;
+  late final Injector? injector =
+      _injector ?? (supported ? Injector.create(settings) : null);
 
   HostStatus status = HostStatus.off;
   PendingRequest? pending;

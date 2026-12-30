@@ -12,6 +12,7 @@ import 'package:remoto_protocol/pairing.dart';
 import 'package:remoto_server/server.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'input_test.dart' show FakeInjector;
 import 'settings_test.dart' show FakeStore;
 
 const _sdp = 'v=0\r\na=fingerprint:sha-256 AA\r\n';
@@ -86,7 +87,11 @@ void main() {
     url = 'ws://127.0.0.1:${server.port}/ws';
     SharedPreferences.setMockInitialValues({'server': url, 'hosting': true});
     settings = await Settings.load(store: FakeStore());
-    host = HostService(settings, audioReady: () => true);
+    host = HostService(
+      settings,
+      audioReady: () => true,
+      injector: FakeInjector(),
+    );
     key = await Ed25519Signer.fromSeed(Ed25519Signer.newSeed());
     await until(() => host.status == HostStatus.online);
   });
