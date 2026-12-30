@@ -32,10 +32,8 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, name: windows, build: windows, out: app/build/windows/x64/runner/Release }
-          - { os: macos-latest, name: macos, build: macos, out: app/build/macos/remoto-macos.zip }
           - { os: ubuntu-latest, name: linux, build: linux, out: app/build/linux/x64/release/bundle }
           - { os: ubuntu-latest, name: android, build: apk, out: app/build/app/outputs/flutter-apk/app-release.apk }
-          - { os: macos-latest, name: ios, build: ios --no-codesign, out: "" }
           - { os: ubuntu-latest, name: web, build: web --no-web-resources-cdn, out: app/build/web }
     runs-on: ${{ matrix.os }}
     steps:
@@ -51,10 +49,7 @@ jobs:
       - run: cd app && flutter build ${{ matrix.build }} --release --dart-define=REMOTO_SERVER=${{ vars.REMOTO_SERVER }}
       - if: matrix.name == 'android'
         run: cd app/android && ./gradlew app:testDebugUnitTest
-      - if: matrix.name == 'macos'
-        run: cd app/build/macos && ditto -c -k --keepParent Build/Products/Release/remoto.app remoto-macos.zip
-      - if: matrix.out != ''
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: remoto-${{ matrix.name }}
           path: ${{ matrix.out }}
