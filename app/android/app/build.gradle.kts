@@ -47,3 +47,11 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // La trae flutter_webrtc: usar la misma versión que declara el complemento.
+    val webrtc = "io.github.webrtc-sdk:android:150.7871.10"
+    compileOnly(webrtc)
+    testImplementation(webrtc)
+    testImplementation("junit:junit:4.13.2")
+}

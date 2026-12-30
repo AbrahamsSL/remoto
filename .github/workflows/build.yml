@@ -49,6 +49,8 @@ jobs:
         with: { distribution: temurin, java-version: "17" }
       # Servidor por defecto de la app: variable REMOTO_SERVER del repositorio.
       - run: cd app && flutter build ${{ matrix.build }} --release --dart-define=REMOTO_SERVER=${{ vars.REMOTO_SERVER }}
+      - if: matrix.name == 'android'
+        run: cd app/android && ./gradlew app:testDebugUnitTest
       - if: matrix.name == 'macos'
         run: cd app/build/macos && ditto -c -k --keepParent Build/Products/Release/remoto.app remoto-macos.zip
       - if: matrix.out != ''
