@@ -43,6 +43,7 @@ dependencies:
   mobile_scanner: ^7.5.1
   qr: ^4.0.1
   dbus: ^0.8.1
+  package_info_plus: ^10.2.2
 
 dev_dependencies:
   remoto_server:
