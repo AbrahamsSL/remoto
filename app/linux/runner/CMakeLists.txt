@@ -29,6 +29,9 @@ set(WEBRTC_PLUGIN "${FLUTTER_MANAGED_DIR}/ephemeral/.plugin_symlinks/flutter_web
 target_include_directories(${BINARY_NAME} PRIVATE "${WEBRTC_PLUGIN}/linux/flutter/include")
 target_link_libraries(${BINARY_NAME} PRIVATE
   "${WEBRTC_PLUGIN}/third_party/libwebrtc/lib/libwebrtc.so" ${CMAKE_DL_LIBS})
+# La misma marca del complemento: cambia la tabla de métodos de WebRTC, y sin
+# ella se llamaría al método equivocado.
+target_compile_definitions(${BINARY_NAME} PRIVATE RTC_DESKTOP_DEVICE)
 target_compile_options(${BINARY_NAME} PRIVATE -include cstdint)
 target_compile_features(${BINARY_NAME} PRIVATE cxx_std_17)
 
