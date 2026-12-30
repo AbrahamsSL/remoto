@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../core/keys.dart';
 import '../core/settings.dart';
+import '../core/video_quality.dart';
 import 'keep_awake.dart';
 import 'key_translator.dart';
 import 'reconnect.dart';
@@ -663,6 +664,40 @@ class _ViewerPageState extends State<ViewerPage>
               PopupMenuItem(value: m.id, child: Text(m.name)),
           ],
         ),
+      if (_session.stats case final st?)
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 6),
+          child: Text(
+            st.compactLabel,
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: _colors.onSurfaceVariant,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+      PopupMenuButton<VideoQuality>(
+        tooltip: 'Calidad de video (${_session.quality.label})',
+        icon: Icon(
+          _session.quality == VideoQuality.saver
+              ? Icons.data_saver_on
+              : Icons.tune,
+        ),
+        initialValue: _session.quality,
+        onSelected: (q) {
+          _session.setQuality(q);
+          unawaited(_settings.setVideoQuality(q));
+          _notify('Calidad: ${q.label}');
+        },
+        itemBuilder: (_) => [
+          for (final q in VideoQuality.values)
+            PopupMenuItem(
+              value: q,
+              child: Text(
+                q == _session.quality ? '✓ ${q.label}' : q.label,
+              ),
+            ),
+        ],
+      ),
       PopupMenuButton<bool>(
         tooltip: 'Portapapeles',
         icon: const Icon(Icons.content_paste),

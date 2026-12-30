@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'secrets/secret_store.dart';
 import 'signaling.dart';
+import 'video_quality.dart';
 
 const _builtInServer = String.fromEnvironment('REMOTO_SERVER');
 
@@ -120,6 +121,9 @@ class Settings extends ChangeNotifier {
 
   bool get trackpadMode => _prefs.getBool('trackpad') ?? true;
 
+  VideoQuality get videoQuality =>
+      VideoQuality.fromCode(_prefs.getString('video_quality'));
+
   static Future<Settings> load({SecretStore? store}) async {
     final s = Settings._(
       await SharedPreferences.getInstance(),
@@ -209,6 +213,9 @@ class Settings extends ChangeNotifier {
       _set(_prefs.setBool('allow_key', v));
   Future<void> setUnattended(bool v) => _set(_prefs.setBool('unattended', v));
   Future<void> setTrackpadMode(bool v) => _set(_prefs.setBool('trackpad', v));
+
+  Future<void> setVideoQuality(VideoQuality q) =>
+      _set(_prefs.setString('video_quality', q.code));
 
   Future<void> regenerateAccessKey() {
     accessKey = generateAccessKey();

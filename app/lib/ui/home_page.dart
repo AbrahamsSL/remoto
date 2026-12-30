@@ -206,6 +206,7 @@ class _ConnectCardState extends State<_ConnectCard> {
               device: device,
               signer: widget.settings.signer,
               myName: widget.settings.deviceName,
+              initialQuality: widget.settings.videoQuality,
             ),
           ),
         ),
