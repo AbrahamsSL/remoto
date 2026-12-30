@@ -33,12 +33,20 @@ cd app && flutter run --release -d windows   # o macos, linux
 ```
 
 3. En la app, abre **Ajustes** y escribe `IP-DEL-SERVIDOR:8080`. Activa
-   **Permitir que lo controlen**; verás un ID y una clave.
-4. En el teléfono abre `http://IP-DEL-SERVIDOR:8080`, o instala la app, e ingresa
-   ese ID y esa clave.
+   **Permitir que lo controlen** y pulsa **Emparejar un dispositivo**.
+4. En el teléfono instala la app, pulsa **Emparejar con un computador** y escanea
+   el QR. Comprueba que ambas pantallas muestren el mismo número y acepta en el
+   computador. Desde el navegador (`http://IP-DEL-SERVIDOR:8080`) se pega el
+   código en vez de escanearlo.
 
-Para entrar sin que nadie acepte en el otro lado, activa **Entrar solo con la
-clave**. Remoto debe estar abierto y la sesión iniciada en ese equipo.
+El QR dura 2 minutos y sirve una sola vez. Los equipos emparejados quedan en
+**Dispositivos autorizados**; **Revocar** les quita el acceso y corta su sesión
+si están conectados.
+
+Para que entren sin que nadie acepte en el computador, activa **Entrar sin
+aceptar aquí**. Remoto debe estar abierto y la sesión iniciada en ese equipo.
+
+**Aceptar también ID y clave** permite entrar sin emparejar. Viene desactivado.
 
 En Linux se necesita X11 y PipeWire o PulseAudio. Para compilar:
 `ninja-build libgtk-3-dev libsecret-1-dev libpulse-dev liblzma-dev`.
@@ -67,20 +75,26 @@ Windows mostrarán advertencias, e iOS exige una cuenta de desarrollador de Appl
 
 ## Seguridad
 
-- La clave la genera la app (12 caracteres al azar) y nunca pasa por el servidor.
-- Cada extremo firma su descripción de conexión, que incluye la huella del
-  cifrado, con una llave derivada de la clave. Un servidor comprometido no puede
-  ver la pantalla ni suplantar a un equipo.
-- La pantalla no se captura hasta comprobar la clave y, por defecto, hasta que
-  alguien acepte.
-- Quien tenga el ID y la clave controla el equipo. Si se filtra, usa **Cambiar la
-  clave**.
-- Las claves se guardan en el llavero del sistema. En Linux quedan sin cifrar en
-  la carpeta del usuario.
+- Cada equipo tiene su propio par de llaves Ed25519. La privada nunca sale de él.
+- El QR lleva la llave pública del computador y un secreto temporal. El secreto
+  no pasa por el servidor: el teléfono solo envía una prueba de que lo conoce.
+- En cada conexión, ambos lados firman un desafío nuevo junto con la descripción
+  de la conexión, que incluye la huella del cifrado. Un servidor comprometido no
+  puede ver la pantalla, suplantar a un equipo ni repetir una conexión anterior.
+- La pantalla no se captura hasta comprobar la identidad y, por defecto, hasta
+  que alguien acepte.
+- Con **Aceptar también ID y clave** activado, quien tenga ambos controla el
+  equipo. La clave tampoco pasa por el servidor.
+- Las llaves se guardan en el almacén seguro del sistema: Keystore en Android,
+  Credenciales en Windows, el llavero en Apple y Secret Service (GNOME Keyring o
+  KWallet) en Linux. Si en Linux no hay ninguno activo, quedan sin cifrar en la
+  carpeta del usuario y la app lo avisa.
+- Un navegador que abre la página por `http://` no ofrece almacén seguro y las
+  guarda sin cifrar. Usa HTTPS o la app instalada.
 
 ## Estructura
 
-- `protocol/`: identidad, claves y firmas; lo comparten la app y el servidor.
+- `protocol/`: identidad, emparejamiento y firmas; lo comparten la app y el servidor.
 - `server/`: servidor de encuentro.
 - `app/lib/host/`: compartir este equipo. `input/` mueve el mouse y escribe en
   cada sistema operativo.
