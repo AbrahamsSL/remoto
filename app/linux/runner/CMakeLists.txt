@@ -9,6 +9,7 @@ project(runner LANGUAGES CXX)
 add_executable(${BINARY_NAME}
   "main.cc"
   "my_application.cc"
+  "wayland_channel.cc"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
 )
 
@@ -22,5 +23,13 @@ add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 # Add dependency libraries. Add any application-specific dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
+
+# Los cuadros de Wayland se entregan directamente a WebRTC.
+set(WEBRTC_PLUGIN "${FLUTTER_MANAGED_DIR}/ephemeral/.plugin_symlinks/flutter_webrtc")
+target_include_directories(${BINARY_NAME} PRIVATE "${WEBRTC_PLUGIN}/linux/flutter/include")
+target_link_libraries(${BINARY_NAME} PRIVATE
+  "${WEBRTC_PLUGIN}/third_party/libwebrtc/lib/libwebrtc.so" ${CMAKE_DL_LIBS})
+target_compile_options(${BINARY_NAME} PRIVATE -include cstdint)
+target_compile_features(${BINARY_NAME} PRIVATE cxx_std_17)
 
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")

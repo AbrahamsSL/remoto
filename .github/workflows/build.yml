@@ -43,7 +43,7 @@ jobs:
       - uses: subosito/flutter-action@v2
         with: { flutter-version: "${{ env.FLUTTER_VERSION }}", cache: true }
       - if: matrix.name == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtk-3-dev libsecret-1-dev libpulse-dev liblzma-dev
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libgtk-3-dev libsecret-1-dev libpulse-dev libpipewire-0.3-dev liblzma-dev
       - if: matrix.name == 'android'
         uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
