@@ -56,14 +56,23 @@ class Signaling {
     }
   }
 
-  void send(Json message) => _channel.sink.add(jsonEncode(message));
+  bool _closed = false;
+
+  /// Si la conexión ya se cerró, el mensaje se descarta: quien termina una
+  /// sesión no debe fallar por no poder avisar.
+  void send(Json message) {
+    if (!_closed) _channel.sink.add(jsonEncode(message));
+  }
 
   void signal(String sid, Json data) =>
       send({'t': 'signal', 'sid': sid, 'data': data});
 
   void end(String sid) => send({'t': 'end', 'sid': sid});
 
-  void close() => _channel.sink.close().ignore();
+  void close() {
+    _closed = true;
+    _channel.sink.close().ignore();
+  }
 }
 
 /// Acepta "midominio.cl", "http://192.168.1.5:8080" o una URL ws(s) completa y

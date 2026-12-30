@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:remoto_protocol/pairing.dart';
 import 'package:remoto_protocol/remoto_protocol.dart';
 
+import '../core/audio_check.dart';
 import '../core/settings.dart';
 import '../core/signaling.dart';
 import 'host_session.dart';
@@ -12,8 +14,11 @@ import 'input/injector.dart';
 enum HostStatus { off, connecting, online, noServer, replaced }
 
 class PendingRequest {
-  PendingRequest(this.name, this._answer);
+  PendingRequest(this.name, this._answer, {this.pairingCode});
   final String name;
+
+  /// Número que debe mostrar el celular, si pide emparejarse.
+  final String? pairingCode;
   final Completer<bool> _answer;
   void answer(bool allow) {
     if (!_answer.isCompleted) _answer.complete(allow);
@@ -22,12 +27,14 @@ class PendingRequest {
 
 /// Mantiene este equipo disponible y atiende una conexión a la vez.
 class HostService extends ChangeNotifier {
-  HostService(this.settings) {
+  HostService(this.settings, {bool Function()? audioReady})
+    : audioReady = audioReady ?? (() => audioAvailable) {
     settings.addListener(_onSettings);
     _onSettings();
   }
 
   final Settings settings;
+  final bool Function() audioReady;
 
   /// iOS no permite que una app controle ni capture el resto del sistema sin
   /// una extensión aparte; en la web pasa lo mismo.
@@ -38,6 +45,9 @@ class HostService extends ChangeNotifier {
 
   HostStatus status = HostStatus.off;
   PendingRequest? pending;
+
+  /// QR en pantalla, si hay uno.
+  PairingInvite? invite;
 
   HostSession? _active;
   String? get connectedTo => _active?.viewerName;
@@ -59,6 +69,7 @@ class HostService extends ChangeNotifier {
   }
 
   void _onSettings() {
+    _dropUnauthorized();
     final wanted = supported && settings.hosting ? settings.serverUrl : null;
     if (wanted == _runningWith) return;
     _runningWith = wanted;
@@ -73,6 +84,33 @@ class HostService extends ChangeNotifier {
       unawaited(_loop(_run, wanted));
     }
   }
+
+  /// Corta en el acto a quien se revocó o entró con un acceso ya desactivado.
+  void _dropUnauthorized() {
+    for (final s in _sessions.values.toList()) {
+      if (s.verified && !s.stillAllowed) unawaited(s.close());
+    }
+  }
+
+  /// Muestra un QR nuevo; el anterior deja de servir.
+  PairingInvite newInvite() {
+    invite?.cancel();
+    final i = invite = PairingInvite();
+    notifyListeners();
+    return i;
+  }
+
+  void cancelInvite() {
+    invite?.cancel();
+    invite = null;
+  }
+
+  String pairingCode(PairingInvite i) => PairingCode(
+    server: settings.serverUrl,
+    deviceId: settings.deviceId,
+    hostKey: settings.signer.publicKey,
+    secret: i.secret,
+  ).encode();
 
   void _setStatus(HostStatus s) {
     status = s;
@@ -132,17 +170,26 @@ class HostService extends ChangeNotifier {
     }
   }
 
-  /// Autoriza una sesión cuya clave ya se comprobó.
-  Future<bool> authorize(HostSession session, String name) async {
+  /// Autoriza una sesión cuya identidad ya se comprobó.
+  Future<bool> authorize(HostSession session) async {
     if (pending != null) return false;
     final active = _active;
     if (active != null) {
       if (active.connected) return false;
       await active.close();
     }
-    if (settings.unattended) return true;
+    return settings.unattended || await ask(session);
+  }
+
+  /// Pregunta en pantalla. Emparejar siempre pasa por aquí.
+  Future<bool> ask(HostSession session, {String? pairingCode}) async {
+    if (pending != null) return false;
     final answer = Completer<bool>();
-    final request = pending = PendingRequest(name, answer);
+    final request = pending = PendingRequest(
+      session.viewerName,
+      answer,
+      pairingCode: pairingCode,
+    );
     notifyListeners();
     final allowed = await Future.any([
       answer.future,

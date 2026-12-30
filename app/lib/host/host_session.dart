@@ -4,9 +4,10 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:remoto_protocol/pairing.dart';
 import 'package:remoto_protocol/remoto_protocol.dart';
 
-import '../core/audio_check.dart';
+import '../core/settings.dart';
 import '../core/signaling.dart';
 import 'capture.dart';
 import 'host_service.dart';
@@ -14,7 +15,7 @@ import 'input_receiver.dart';
 import 'sdp_bitrate.dart';
 
 /// Un equipo que intenta conectarse a este. No se captura la pantalla ni se
-/// abre ningún enlace hasta comprobar la clave.
+/// abre ningún enlace hasta comprobar su identidad.
 class HostSession {
   HostSession({
     required this.service,
@@ -26,14 +27,28 @@ class HostSession {
   final Signaling signaling;
   final String sid;
 
-  final _nonce = randomHex(16);
+  late final _challenge = HostChallenge(
+    deviceId: service.settings.deviceId,
+    hostKey: service.settings.signer.publicKey,
+  );
   final _closed = Completer<void>();
   Future<void> get closed => _closed.future;
 
   String viewerName = '';
   bool connected = false;
 
-  bool _gotOffer = false;
+  /// Ya demostró quién es, con su llave ([_viewerKey]) o con la clave.
+  bool verified = false;
+  String? _viewerKey;
+
+  bool get stillAllowed {
+    final key = _viewerKey;
+    return key != null
+        ? service.settings.isPaired(key)
+        : service.settings.allowAccessKey;
+  }
+
+  bool _answered = false;
   Timer? _timeout, _dropTimer;
   RTCPeerConnection? _pc;
   RTCDataChannel? _channel;
@@ -47,13 +62,17 @@ class HostSession {
 
   void start() {
     _timeout = Timer(const Duration(seconds: 30), close);
-    signaling.signal(sid, {'k': 'hello', 'nonce': _nonce});
+    signaling.signal(sid, {'k': 'hello', 'nonce': _challenge.nonce});
   }
 
   Future<void> onSignal(Json m) async {
     try {
       switch (m['k']) {
-        case 'offer':
+        case 'pair' when !_answered:
+          _answered = true;
+          await _onPair(m);
+        case 'offer' when !_answered:
+          _answered = true;
           await _onOffer(m);
         case 'ice':
           final c = m['c'];
@@ -79,33 +98,113 @@ class HostSession {
     unawaited(close());
   }
 
-  Future<void> _onOffer(Json m) async {
-    if (_gotOffer) return;
-    _gotOffer = true;
-    final sdp = m['sdp'], nonce = m['nonce'], name = m['name'];
+  static String _clean(Object? name) {
+    final s = '$name'.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ').trim();
+    return s.length > 60 ? s.substring(0, 60) : s;
+  }
+
+  static const _errorCodes = {
+    AuthError.signature: 'signature',
+    AuthError.replay: 'signature',
+    AuthError.invite: 'invite',
+    AuthError.unpaired: 'unpaired',
+  };
+
+  Future<void> _onPair(Json m) async {
+    final r = await _challenge.verifyPair(m, invite: service.invite);
+    final key = r.viewerKey;
+    if (key == null) return _fail(_errorCodes[r.error]!);
+    _timeout?.cancel();
+    viewerName = _clean(m['name']);
+    final viewerNonce = m['nonce'] as String;
+    signaling.signal(sid, {'k': 'wait'});
+    final settings = service.settings;
+    final allowed = await service.ask(
+      this,
+      pairingCode: comparisonCode(settings.signer.publicKey, key, viewerNonce),
+    );
+    if (!allowed) return _fail('denied');
+    final name = settings.deviceName;
+    final sig = await _challenge.signReply(
+      settings.signer,
+      purpose: Purpose.pair,
+      viewerKey: key,
+      viewerNonce: viewerNonce,
+      name: name,
+    );
+    await settings.addPaired(
+      PairedDevice(publicKey: key, name: viewerName, since: DateTime.now()),
+    );
+    signaling.signal(sid, {'k': 'paired', 'name': name, 'sig': sig});
+    await close();
+  }
+
+  /// Comprueba quién llama y devuelve cómo firmar la respuesta, o `null` si
+  /// se rechazó.
+  Future<Future<Json> Function(String sdp)?> _verifyOffer(Json m) async {
+    final settings = service.settings;
+    final nonce = m['nonce'];
+    if (m['pub'] != null) {
+      final r = await _challenge.verifyConnect(m, isPaired: settings.isPaired);
+      final key = r.viewerKey;
+      if (key == null) {
+        _fail(_errorCodes[r.error]!);
+        return null;
+      }
+      _viewerKey = key;
+      final name = settings.deviceName;
+      return (sdp) async => {
+        'name': name,
+        'sig': await _challenge.signReply(
+          settings.signer,
+          purpose: Purpose.connect,
+          viewerKey: key,
+          viewerNonce: nonce as String,
+          name: name,
+          sdp: sdp,
+        ),
+      };
+    }
+
+    // Respaldo con ID y clave, solo si está activado.
+    if (!settings.allowAccessKey) {
+      _fail('unpaired');
+      return null;
+    }
+    final sdp = m['sdp'], name = m['name'];
     if (sdp is! String || !isNonce(nonce) || name is! String) {
-      return _fail('error');
+      _fail('error');
+      return null;
     }
     final key = await service.sessionKey();
     String sign(Role role, String text) => signSdp(
       key: key,
       role: role,
-      deviceId: service.settings.deviceId,
-      hostNonce: _nonce,
+      deviceId: settings.deviceId,
+      hostNonce: _challenge.nonce,
       viewerNonce: nonce as String,
       sdp: text,
     );
     if (!sameMac(sign(Role.viewer, '$sdp\n$name'), m['mac'])) {
-      return _fail('key');
+      _fail('key');
+      return null;
     }
+    return (sdp) async => {'mac': sign(Role.host, sdp)};
+  }
 
-    if (!audioAvailable) return _fail('audio');
+  Future<void> _onOffer(Json m) async {
+    final reply = await _verifyOffer(m);
+    if (reply == null) return;
+    final sdp = m['sdp'] as String;
+    verified = true;
+    if (!service.audioReady()) return _fail('audio');
 
     _timeout?.cancel();
-    viewerName = name.length > 60 ? name.substring(0, 60) : name;
+    viewerName = _clean(m['name']);
     if (!service.settings.unattended) signaling.signal(sid, {'k': 'wait'});
-    if (!await service.authorize(this, viewerName)) return _fail('denied');
+    if (!await service.authorize(this)) return _fail('denied');
     if (_closed.isCompleted) return;
+    if (!stillAllowed) return _fail('unpaired');
     if (!service.activate(this)) return _fail('denied');
     _timeout = Timer(const Duration(seconds: 90), close);
 
@@ -142,7 +241,7 @@ class HostSession {
     signaling.signal(sid, {
       'k': 'answer',
       'sdp': answer.sdp,
-      'mac': sign(Role.host, answer.sdp!),
+      ...await reply(answer.sdp!),
     });
   }
 

@@ -7,8 +7,11 @@ import 'package:remoto_protocol/remoto_protocol.dart';
 import '../core/settings.dart';
 import '../core/signaling.dart';
 import '../host/host_service.dart';
+import '../viewer/pairing_page.dart';
 import '../viewer/viewer_page.dart';
 import '../viewer/viewer_session.dart';
+import 'invite_dialog.dart';
+import 'request_card.dart';
 
 class HomePage extends StatelessWidget {
   const HomePage({super.key, required this.settings, required this.host});
@@ -56,7 +59,10 @@ class HomePage extends StatelessWidget {
                           onPressed: () => _openSettings(context, settings),
                         ),
                       if (host.pending case final request?)
-                        _RequestBanner(request: request),
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 16),
+                          child: RequestCard(request: request),
+                        ),
                       if (share != null && box.maxWidth >= 760)
                         Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -84,6 +90,9 @@ class HomePage extends StatelessWidget {
     },
   );
 }
+
+String _date(DateTime d) =>
+    '${'${d.day}'.padLeft(2, '0')}-${'${d.month}'.padLeft(2, '0')}-${d.year}';
 
 class _Section extends StatelessWidget {
   const _Section({required this.title, required this.children});
@@ -135,45 +144,6 @@ class _Notice extends StatelessWidget {
   }
 }
 
-class _RequestBanner extends StatelessWidget {
-  const _RequestBanner({required this.request});
-  final PendingRequest request;
-
-  @override
-  Widget build(BuildContext context) => Card(
-    margin: const EdgeInsets.only(bottom: 16),
-    color: Theme.of(context).colorScheme.primaryContainer,
-    child: Padding(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            '"${request.name}" quiere controlar este equipo',
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
-          const SizedBox(height: 4),
-          const Text('Ingresó la clave correcta. Verá tu pantalla completa.'),
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            children: [
-              FilledButton(
-                onPressed: () => request.answer(true),
-                child: const Text('Permitir'),
-              ),
-              OutlinedButton(
-                onPressed: () => request.answer(false),
-                child: const Text('Rechazar'),
-              ),
-            ],
-          ),
-        ],
-      ),
-    ),
-  );
-}
-
 class _ConnectCard extends StatefulWidget {
   const _ConnectCard({required this.settings});
   final Settings settings;
@@ -200,26 +170,42 @@ class _ConnectCardState extends State<_ConnectCard> {
       _idError = id == null ? 'El ID son 9 números' : null;
       _keyError = key == null ? 'La clave tiene 12 letras y números' : null;
     });
-    if (id != null && key != null) _open(id, key, _remember);
+    if (id == null || key == null) return;
+    _open(
+      SavedDevice(id: id, name: 'Equipo', accessKey: key),
+      remember: _remember,
+    );
   }
 
-  void _open(String id, String key, bool remember) {
-    final server = widget.settings.serverUrl;
+  Future<void> _pair() async {
+    final device = await Navigator.push(
+      context,
+      MaterialPageRoute<SavedDevice>(
+        builder: (_) => PairingPage(settings: widget.settings),
+      ),
+    );
+    if (device != null && mounted) _open(device);
+  }
+
+  void _open(SavedDevice device, {bool remember = false}) {
+    final server = device.server ?? widget.settings.serverUrl;
     if (server.isEmpty) {
       _openSettings(context, widget.settings);
       return;
     }
-    Navigator.push(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) => ViewerPage(
-          settings: widget.settings,
-          remember: remember,
-          session: ViewerSession(
-            serverUrl: server,
-            deviceId: id,
-            accessKey: key,
-            myName: widget.settings.deviceName,
+    unawaited(
+      Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => ViewerPage(
+            settings: widget.settings,
+            remember: remember,
+            session: ViewerSession(
+              serverUrl: server,
+              device: device,
+              signer: widget.settings.signer,
+              myName: widget.settings.deviceName,
+            ),
           ),
         ),
       ),
@@ -237,49 +223,69 @@ class _ConnectCardState extends State<_ConnectCard> {
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.computer),
             title: Text(d.name),
-            subtitle: Text(formatDeviceId(d.id)),
-            onTap: () => _open(d.id, d.key, true),
+            subtitle: Text(d.hostKey == null ? 'Con ID y clave' : 'Emparejado'),
+            onTap: () => _open(d),
             trailing: IconButton(
               tooltip: 'Olvidar ${d.name}',
               onPressed: () => widget.settings.removeDevice(d.id),
               icon: const Icon(Icons.delete_outline),
             ),
           ),
-        if (devices.isNotEmpty) const Divider(height: 32),
-        TextField(
-          controller: _id,
-          keyboardType: TextInputType.number,
-          textInputAction: TextInputAction.next,
-          decoration: InputDecoration(
-            labelText: 'ID del equipo',
-            hintText: '123 456 789',
-            errorText: _idError,
-            border: const OutlineInputBorder(),
-          ),
-        ),
-        const SizedBox(height: 12),
-        TextField(
-          controller: _key,
-          autocorrect: false,
-          enableSuggestions: false,
-          textCapitalization: TextCapitalization.characters,
-          onSubmitted: (_) => _submit(),
-          decoration: InputDecoration(
-            labelText: 'Clave de acceso',
-            hintText: 'XXXX-XXXX-XXXX',
-            errorText: _keyError,
-            border: const OutlineInputBorder(),
-          ),
-        ),
-        CheckboxListTile(
-          contentPadding: EdgeInsets.zero,
-          controlAffinity: ListTileControlAffinity.leading,
-          value: _remember,
-          onChanged: (v) => setState(() => _remember = v ?? false),
-          title: const Text('Recordar este equipo'),
+        if (devices.isNotEmpty) const SizedBox(height: 12),
+        FilledButton.icon(
+          onPressed: _pair,
+          icon: const Icon(Icons.qr_code_scanner),
+          label: const Text('Emparejar con un computador'),
         ),
         const SizedBox(height: 8),
-        FilledButton(onPressed: _submit, child: const Text('Conectar')),
+        ExpansionTile(
+          tilePadding: EdgeInsets.zero,
+          shape: const Border(),
+          title: const Text('Usar ID y clave'),
+          children: [
+            const SizedBox(height: 8),
+            TextField(
+              controller: _id,
+              keyboardType: TextInputType.number,
+              textInputAction: TextInputAction.next,
+              decoration: InputDecoration(
+                labelText: 'ID del equipo',
+                hintText: '123 456 789',
+                errorText: _idError,
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _key,
+              autocorrect: false,
+              enableSuggestions: false,
+              textCapitalization: TextCapitalization.characters,
+              onSubmitted: (_) => _submit(),
+              decoration: InputDecoration(
+                labelText: 'Clave de acceso',
+                hintText: 'XXXX-XXXX-XXXX',
+                errorText: _keyError,
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              value: _remember,
+              onChanged: (v) => setState(() => _remember = v ?? false),
+              title: const Text('Recordar este equipo'),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton(
+                onPressed: _submit,
+                child: const Text('Conectar'),
+              ),
+            ),
+          ],
+        ),
       ],
     );
   }
@@ -345,36 +351,74 @@ class _ShareCard extends StatelessWidget {
           ),
         if (settings.hosting) ...[
           _PermissionNotice(host: host),
-          const SizedBox(height: 8),
-          _Copyable(label: 'ID', value: formatDeviceId(settings.deviceId)),
-          _Copyable(
-            label: 'Clave de acceso',
-            value: formatAccessKey(settings.accessKey),
-            secret: true,
+          const SizedBox(height: 12),
+          FilledButton.icon(
+            onPressed: () => showDialog<void>(
+              context: context,
+              builder: (_) => InviteDialog(host: host),
+            ),
+            icon: const Icon(Icons.qr_code),
+            label: const Text('Emparejar un dispositivo'),
           ),
+          const SizedBox(height: 16),
+          Text('Dispositivos autorizados', style: theme.textTheme.titleSmall),
+          if (settings.paired.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 8),
+              child: Text('Ninguno. Empareja tu celular para controlarlo.'),
+            ),
+          for (final d in settings.paired)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.smartphone),
+              title: Text(d.name),
+              subtitle: Text('Desde el ${_date(d.since)}'),
+              trailing: TextButton(
+                onPressed: () => settings.revoke(d.publicKey),
+                child: const Text('Revocar'),
+              ),
+            ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             value: settings.unattended,
             onChanged: settings.setUnattended,
-            title: const Text('Entrar solo con la clave'),
+            title: const Text('Entrar sin aceptar aquí'),
             subtitle: Text(
               settings.unattended
-                  ? 'Nadie tiene que aceptar aquí. Quien tenga la clave entra.'
+                  ? 'Los dispositivos autorizados entran directamente.'
                   : 'Alguien debe aceptar cada conexión en este equipo.',
             ),
           ),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: TextButton(
-              onPressed: () => _confirmNewKey(context),
-              child: const Text('Cambiar la clave'),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: settings.allowAccessKey,
+            onChanged: settings.setAllowAccessKey,
+            title: const Text('Aceptar también ID y clave'),
+            subtitle: const Text(
+              'Menos seguro: entra cualquiera que los tenga, sin emparejar.',
             ),
           ),
+          if (settings.allowAccessKey) ...[
+            _Copyable(label: 'ID', value: formatDeviceId(settings.deviceId)),
+            _Copyable(
+              label: 'Clave de acceso',
+              value: formatAccessKey(settings.accessKey),
+              secret: true,
+            ),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: () => _confirmNewKey(context),
+                child: const Text('Cambiar la clave'),
+              ),
+            ),
+          ],
           if (!settings.secureStorageWorks)
             const _Notice(
               text:
-                  'En este equipo las claves quedan guardadas sin cifrar en tu '
-                  'carpeta de usuario.',
+                  'Este equipo no tiene un almacén seguro activo (GNOME Keyring o '
+                  'KWallet): las llaves quedan sin cifrar en tu carpeta de '
+                  'usuario.',
             ),
         ],
       ],

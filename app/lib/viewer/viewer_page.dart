@@ -116,7 +116,7 @@ class _ViewerPageState extends State<ViewerPage>
           SavedDevice(
             id: _session.deviceId,
             name: info.name,
-            key: _session.accessKey,
+            accessKey: _session.device.accessKey,
           ),
         ),
       );
@@ -498,7 +498,7 @@ class _ViewerPageState extends State<ViewerPage>
     final text = switch (_session.phase) {
       ViewerPhase.ended => _session.error ?? 'Conexión terminada.',
       ViewerPhase.waiting =>
-        'Clave correcta. Falta que acepten en el otro equipo.',
+        'Identidad comprobada. Falta que acepten en el otro equipo.',
       _ => 'Conectando…',
     };
     return Center(
@@ -544,8 +544,8 @@ class _ViewerPageState extends State<ViewerPage>
         remember: widget.remember,
         session: ViewerSession(
           serverUrl: _session.serverUrl,
-          deviceId: _session.deviceId,
-          accessKey: _session.accessKey,
+          device: _session.device,
+          signer: _session.signer,
           myName: _session.myName,
         ),
       ),

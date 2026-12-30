@@ -4,9 +4,11 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:remoto_protocol/pairing.dart';
 import 'package:remoto_protocol/remoto_protocol.dart';
 
 import '../core/audio_check.dart';
+import '../core/settings.dart';
 import '../core/signaling.dart';
 
 enum ViewerPhase { connecting, waiting, connected, ended }
@@ -33,14 +35,18 @@ class RemoteInfo {
 class ViewerSession extends ChangeNotifier {
   ViewerSession({
     required this.serverUrl,
-    required this.deviceId,
-    required this.accessKey,
+    required this.device,
+    required this.signer,
     required this.myName,
   }) {
     unawaited(_run());
   }
 
-  final String serverUrl, deviceId, accessKey, myName;
+  final String serverUrl, myName;
+  final SavedDevice device;
+  final DeviceSigner signer;
+
+  String get deviceId => device.id;
 
   final renderer = RTCVideoRenderer();
   ViewerPhase phase = ViewerPhase.connecting;
@@ -49,6 +55,9 @@ class ViewerSession extends ChangeNotifier {
 
   /// Se llama al recibir el portapapeles del otro equipo.
   void Function(String text)? onClipboard;
+
+  /// Presente si el equipo está emparejado; si no, se usa la clave.
+  ViewerAuth? _auth;
 
   final _nonce = randomHex(16);
   Uint8List? _key;
@@ -61,10 +70,17 @@ class ViewerSession extends ChangeNotifier {
   bool _remoteSet = false, _offerSent = false, _disposed = false;
   Timer? _timeout, _dropTimer;
 
-  static const _errors = {
+  static const errors = {
     'offline':
         'Ese equipo no está disponible. Revisa el ID y que Remoto esté abierto '
         'y compartiendo allá.',
+    'unpaired':
+        'Este dispositivo no está autorizado en el otro equipo. Emparéjalo con '
+        'el código QR.',
+    'invite': 'El código QR venció o ya se usó. Genera uno nuevo.',
+    'signature':
+        'No se pudo comprobar la identidad de este dispositivo. La conexión se '
+        'canceló por seguridad.',
     'key': 'La clave de acceso no es correcta.',
     'denied': 'El otro equipo rechazó la conexión o ya está en uso.',
     'busy': 'El otro equipo tiene demasiados intentos en curso.',
@@ -86,7 +102,10 @@ class ViewerSession extends ChangeNotifier {
         );
       }
       await renderer.initialize();
-      _key = await compute(deriveSessionKey, (accessKey, deviceId));
+      final accessKey = device.accessKey;
+      if (device.hostKey == null && accessKey != null) {
+        _key = await compute(deriveSessionKey, (accessKey, deviceId));
+      }
       if (_disposed) return;
       final s = await Signaling.connect(serverUrl);
       if (_disposed) return s.close();
@@ -117,7 +136,7 @@ class ViewerSession extends ChangeNotifier {
       case 'joined':
         _sid = m['sid'] as String;
       case 'error':
-        _end(_errors[m['code']] ?? 'El servidor rechazó la conexión.');
+        _end(errors[m['code']] ?? 'El servidor rechazó la conexión.');
       case 'end':
         if (phase != ViewerPhase.connected) {
           _end('El otro equipo cerró la conexión.');
@@ -140,10 +159,10 @@ class ViewerSession extends ChangeNotifier {
         phase = ViewerPhase.waiting;
         notifyListeners();
       case 'fail':
-        _end(_errors[m['code']] ?? 'El otro equipo no pudo conectarse.');
+        _end(errors[m['code']] ?? 'El otro equipo no pudo conectarse.');
       case 'answer' when !_remoteSet && _pc != null:
         final sdp = m['sdp'];
-        if (sdp is! String || !sameMac(_sign(Role.host, sdp), m['mac'])) {
+        if (sdp is! String || !await _verifyHost(sdp, m)) {
           return _end(
             'No se pudo comprobar la identidad del otro equipo. La conexión se '
             'canceló por seguridad.',
@@ -172,6 +191,39 @@ class ViewerSession extends ChangeNotifier {
             ? await _pc?.addCandidate(candidate)
             : _candidates.add(candidate);
     }
+  }
+
+  Future<bool> _verifyHost(String sdp, Json m) async {
+    final auth = _auth;
+    if (auth == null) return sameMac(_sign(Role.host, sdp), m['mac']);
+    final name = m['name'];
+    return name is String &&
+        await auth.verifyReply(
+          m['sig'],
+          purpose: Purpose.connect,
+          hostName: name,
+          sdp: sdp,
+        );
+  }
+
+  Future<Json> _signOffer(String sdp) async {
+    final hostKey = device.hostKey;
+    if (hostKey == null) {
+      return {
+        'sdp': sdp,
+        'name': myName,
+        'nonce': _nonce,
+        'mac': _sign(Role.viewer, '$sdp\n$myName'),
+      };
+    }
+    final auth = _auth = ViewerAuth(
+      signer: signer,
+      deviceId: deviceId,
+      hostKey: hostKey,
+      hostNonce: _hostNonce!,
+      name: myName,
+    );
+    return auth.connectMessage(sdp);
   }
 
   String _sign(Role role, String text) => signSdp(
@@ -216,13 +268,7 @@ class ViewerSession extends ChangeNotifier {
     );
     final offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    signaling.signal(sid, {
-      'k': 'offer',
-      'sdp': offer.sdp,
-      'name': myName,
-      'nonce': _nonce,
-      'mac': _sign(Role.viewer, '${offer.sdp}\n$myName'),
-    });
+    signaling.signal(sid, {'k': 'offer', ...await _signOffer(offer.sdp!)});
     _offerSent = true;
     for (final c in _localCandidates) {
       signaling.signal(sid, {'k': 'ice', 'c': c.toMap()});

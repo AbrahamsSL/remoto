@@ -1,47 +1,92 @@
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:remoto_protocol/pairing.dart';
 import 'package:remoto_protocol/remoto_protocol.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'secrets/secret_store.dart';
 import 'signaling.dart';
 
 const _builtInServer = String.fromEnvironment('REMOTO_SERVER');
 
+/// Un equipo que se puede controlar desde aquí. Tiene [hostKey] si se
+/// emparejó, o [accessKey] si se guardó con ID y clave.
 class SavedDevice {
-  const SavedDevice({required this.id, required this.name, required this.key});
+  const SavedDevice({
+    required this.id,
+    required this.name,
+    this.server,
+    this.hostKey,
+    this.accessKey,
+  });
 
   factory SavedDevice.fromJson(Json j) => SavedDevice(
     id: j['id'] as String,
     name: j['name'] as String,
-    key: j['key'] as String,
+    server: j['server'] as String?,
+    hostKey: j['hostKey'] as String?,
+    accessKey: j['key'] as String?,
   );
 
-  final String id, name, key;
+  final String id, name;
+  final String? server, hostKey, accessKey;
 
-  Json toJson() => {'id': id, 'name': name, 'key': key};
+  Json toJson() => {
+    'id': id,
+    'name': name,
+    'server': ?server,
+    'hostKey': ?hostKey,
+    'key': ?accessKey,
+  };
 }
 
-/// Preferencias del equipo. Los secretos van al llavero del sistema.
-class Settings extends ChangeNotifier {
-  Settings._(this._prefs);
+/// Un dispositivo autorizado a controlar este equipo.
+class PairedDevice {
+  const PairedDevice({
+    required this.publicKey,
+    required this.name,
+    required this.since,
+  });
 
-  static const _secure = FlutterSecureStorage(
-    // El llavero clásico no exige firmar la app con un equipo de Apple.
-    mOptions: MacOsOptions(usesDataProtectionKeychain: false),
+  factory PairedDevice.fromJson(Json j) => PairedDevice(
+    publicKey: j['pub'] as String,
+    name: j['name'] as String,
+    since: DateTime.parse(j['since'] as String),
   );
 
+  final String publicKey, name;
+  final DateTime since;
+
+  Json toJson() => {
+    'pub': publicKey,
+    'name': name,
+    'since': since.toIso8601String(),
+  };
+}
+
+/// El almacén seguro guarda datos de Remoto, pero ahora no se puede leer.
+class SecretsUnavailable implements Exception {}
+
+/// Preferencias del equipo. Los secretos van al almacén seguro del sistema.
+class Settings extends ChangeNotifier {
+  Settings._(this._prefs, this._store);
+
   final SharedPreferences _prefs;
+  final SecretStore _store;
 
   late String deviceSecret;
   late String accessKey;
-  List<SavedDevice> devices = [];
 
-  /// `false` si los secretos quedan en el archivo de preferencias. En Linux es
-  /// siempre así: sin un llavero activo, el plugin aborta la app completa.
-  bool secureStorageWorks =
-      kIsWeb || defaultTargetPlatform != TargetPlatform.linux;
+  /// Firma por este dispositivo. La llave privada nunca sale de aquí.
+  late DeviceSigner signer;
+
+  List<SavedDevice> devices = [];
+  List<PairedDevice> paired = [];
+
+  /// `false` si no hay almacén seguro y los secretos quedaron en el archivo de
+  /// preferencias.
+  bool secureStorageWorks = true;
 
   String get deviceId => deviceIdFromSecret(deviceSecret);
 
@@ -67,23 +112,37 @@ class Settings extends ChangeNotifier {
   /// Compartir este equipo mientras la app esté abierta.
   bool get hosting => _prefs.getBool('hosting') ?? false;
 
-  /// Entrar con la clave sin que nadie acepte en este equipo.
+  /// Aceptar también a quien tenga el ID y la clave, sin emparejar.
+  bool get allowAccessKey => _prefs.getBool('allow_key') ?? false;
+
+  /// Entrar sin que nadie acepte en este equipo.
   bool get unattended => _prefs.getBool('unattended') ?? false;
 
   bool get trackpadMode => _prefs.getBool('trackpad') ?? true;
 
-  static Future<Settings> load() async {
-    final s = Settings._(await SharedPreferences.getInstance());
+  static Future<Settings> load({SecretStore? store}) async {
+    final s = Settings._(
+      await SharedPreferences.getInstance(),
+      store ?? SecretStore.platform(),
+    );
     s.deviceSecret = await s._secretOr('device_secret', () => randomHex(32));
     s.accessKey = await s._secretOr('access_key', generateAccessKey);
-    final saved = await s._read('devices');
-    if (saved != null) {
-      s.devices = [
-        for (final d in jsonDecode(saved) as List)
-          SavedDevice.fromJson(d as Json),
-      ];
-    }
+    s.signer = await Ed25519Signer.fromSeed(
+      await s._secretOr('identity', Ed25519Signer.newSeed),
+    );
+    s.devices = await s._list('devices', SavedDevice.fromJson);
+    final revoked = s._revoked;
+    s.paired = [
+      for (final d in await s._list('paired', PairedDevice.fromJson))
+        if (!revoked.contains(d.publicKey)) d,
+    ];
     return s;
+  }
+
+  Future<List<T>> _list<T>(String key, T Function(Json) fromJson) async {
+    final saved = await _read(key);
+    if (saved == null) return [];
+    return [for (final d in jsonDecode(saved) as List) fromJson(d as Json)];
   }
 
   Future<String> _secretOr(String key, String Function() create) async {
@@ -95,17 +154,24 @@ class Settings extends ChangeNotifier {
   }
 
   Future<String?> _read(String key) async {
-    // Si alguna vez se guardó sin llavero, ese valor es el vigente.
     final plain = _prefs.getString('plain_$key');
     if (plain != null) {
-      secureStorageWorks = false;
+      // Se guardó cuando no había almacén seguro: moverlo si ahora lo hay.
+      try {
+        await _write(key, plain);
+      } catch (_) {
+        // Sigue en las preferencias; se intentará la próxima vez.
+      }
       return plain;
     }
     if (!secureStorageWorks) return null;
     try {
-      return await _secure.read(key: key);
+      return await _store.read(key);
     } catch (e) {
-      debugPrint('Llavero no disponible: $e');
+      debugPrint('Almacén seguro no disponible: $e');
+      // Si ya se había usado, seguir crearía otra identidad y se perderían los
+      // emparejamientos. Mejor detenerse y avisar.
+      if (_prefs.getBool('secure_used') ?? false) throw SecretsUnavailable();
       secureStorageWorks = false;
       return null;
     }
@@ -114,10 +180,13 @@ class Settings extends ChangeNotifier {
   Future<void> _write(String key, String value) async {
     if (secureStorageWorks) {
       try {
-        await _secure.write(key: key, value: value);
+        await _store.write(key, value);
+        await _prefs.setBool('secure_used', true);
+        await _prefs.remove('plain_$key');
         return;
       } catch (e) {
-        debugPrint('Llavero no disponible: $e');
+        debugPrint('Almacén seguro no disponible: $e');
+        if (_prefs.getBool('secure_used') ?? false) rethrow;
         secureStorageWorks = false;
       }
     }
@@ -132,6 +201,8 @@ class Settings extends ChangeNotifier {
   Future<void> setServer(String v) => _set(_prefs.setString('server', v));
   Future<void> setDeviceName(String v) => _set(_prefs.setString('name', v));
   Future<void> setHosting(bool v) => _set(_prefs.setBool('hosting', v));
+  Future<void> setAllowAccessKey(bool v) =>
+      _set(_prefs.setBool('allow_key', v));
   Future<void> setUnattended(bool v) => _set(_prefs.setBool('unattended', v));
   Future<void> setTrackpadMode(bool v) => _set(_prefs.setBool('trackpad', v));
 
@@ -153,4 +224,46 @@ class Settings extends ChangeNotifier {
   Future<void> _saveDevices() => _set(
     _write('devices', jsonEncode([for (final d in devices) d.toJson()])),
   );
+
+  bool isPaired(String publicKey) =>
+      paired.any((d) => d.publicKey == publicKey);
+
+  /// Revocados que quizá sigan en el almacén seguro. Van en las preferencias,
+  /// que siempre se pueden escribir, para que una revocación nunca se pierda.
+  List<String> get _revoked => _prefs.getStringList('revoked') ?? const [];
+
+  Future<void> addPaired(PairedDevice d) async {
+    final before = paired;
+    paired = [d, ...paired.where((e) => e.publicKey != d.publicKey)];
+    try {
+      await _savePaired();
+    } catch (_) {
+      // Sin guardar no hay alta: no dejarlo autorizado solo en memoria.
+      paired = [
+        for (final e in before)
+          if (e.publicKey != d.publicKey) e,
+      ];
+      notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Rige de inmediato, y también tras reiniciar aunque el almacén falle.
+  Future<void> revoke(String publicKey) async {
+    paired = paired.where((d) => d.publicKey != publicKey).toList();
+    notifyListeners();
+    await _prefs.setStringList('revoked', {..._revoked, publicKey}.toList());
+    try {
+      await _savePaired();
+    } catch (e) {
+      debugPrint('La revocación quedó anotada en las preferencias: $e');
+    }
+  }
+
+  Future<void> _savePaired() async {
+    await _write('paired', jsonEncode([for (final d in paired) d.toJson()]));
+    // La lista guardada ya refleja todo lo revocado.
+    await _prefs.remove('revoked');
+    notifyListeners();
+  }
 }
