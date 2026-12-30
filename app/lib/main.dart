@@ -1,9 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'core/settings.dart';
+import 'core/tray_controller.dart';
+import 'core/tray_platform.dart';
 import 'host/host_service.dart';
 import 'ui/home_page.dart';
+
+TrayController? _trayController;
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -13,7 +19,11 @@ Future<void> main() async {
 Future<void> _start() async {
   try {
     final settings = await Settings.load();
-    runApp(RemotoApp(settings: settings, host: HostService(settings)));
+    final host = HostService(settings);
+    await _trayController?.dispose();
+    _trayController = createDesktopTrayController(settings, host);
+    unawaited(_trayController?.start());
+    runApp(RemotoApp(settings: settings, host: host));
   } on SecretsUnavailable {
     runApp(const LockedApp());
   }

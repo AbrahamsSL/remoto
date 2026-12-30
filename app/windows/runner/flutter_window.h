@@ -3,6 +3,9 @@
 
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
+#include <shellapi.h>
 
 #include <memory>
 
@@ -23,11 +26,28 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  void SetupDesktopChannels();
+  bool AddTrayIcon();
+  void UpdateTrayIcon(const std::string& tooltip, bool has_viewer);
+  void RemoveTrayIcon();
+  void ShowTrayMenu();
+  void RestoreAndFocus();
+
   // The project to run.
   flutter::DartProject project_;
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      window_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      tray_channel_;
+
+  bool hide_on_close_ = false;
+  bool tray_added_ = false;
+  bool tray_has_viewer_ = false;
+  NOTIFYICONDATAW tray_data_{};
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

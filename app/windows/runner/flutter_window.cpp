@@ -1,8 +1,31 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
+
+namespace {
+
+constexpr UINT kTrayIconMessage = WM_APP + 1;
+constexpr UINT kTrayIconId = 1;
+constexpr UINT kMenuOpenId = 1;
+constexpr UINT kMenuDisconnectId = 2;
+constexpr UINT kMenuQuitId = 3;
+
+std::wstring Utf8ToWide(const std::string& text) {
+  if (text.empty()) return std::wstring();
+  int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(),
+                                static_cast<int>(text.size()), nullptr, 0);
+  if (len <= 0) return std::wstring();
+  std::wstring wide(static_cast<size_t>(len), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+                      wide.data(), len);
+  return wide;
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -25,6 +48,7 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  SetupDesktopChannels();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -39,7 +63,154 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+void FlutterWindow::SetupDesktopChannels() {
+  auto* messenger = flutter_controller_->engine()->messenger();
+  const auto& codec = flutter::StandardMethodCodec::GetInstance();
+
+  window_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          messenger, "cl.remoto/window", &codec);
+  window_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        const auto& method = call.method_name();
+        if (method == "setHideOnClose") {
+          if (const auto* val = std::get_if<bool>(call.arguments())) {
+            hide_on_close_ = *val;
+          }
+          result->Success();
+        } else if (method == "show") {
+          RestoreAndFocus();
+          result->Success();
+        } else if (method == "hide") {
+          ShowWindow(GetHandle(), SW_HIDE);
+          result->Success();
+        } else if (method == "quit") {
+          hide_on_close_ = false;
+          RemoveTrayIcon();
+          DestroyWindow(GetHandle());
+          result->Success();
+        } else {
+          result->NotImplemented();
+        }
+      });
+
+  tray_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          messenger, "cl.remoto/tray", &codec);
+  tray_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        const auto& method = call.method_name();
+        if (method == "init") {
+          result->Success(flutter::EncodableValue(AddTrayIcon()));
+        } else if (method == "update") {
+          std::string tooltip = "Remoto";
+          bool has_viewer = false;
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto tip_it = map->find(flutter::EncodableValue("tooltip"));
+            if (tip_it != map->end()) {
+              if (const auto* s = std::get_if<std::string>(&tip_it->second)) {
+                tooltip = *s;
+              }
+            }
+            auto viewer_it = map->find(flutter::EncodableValue("hasViewer"));
+            if (viewer_it != map->end()) {
+              if (const auto* b = std::get_if<bool>(&viewer_it->second)) {
+                has_viewer = *b;
+              }
+            }
+          }
+          UpdateTrayIcon(tooltip, has_viewer);
+          result->Success();
+        } else if (method == "dispose") {
+          RemoveTrayIcon();
+          result->Success();
+        } else {
+          result->NotImplemented();
+        }
+      });
+}
+
+bool FlutterWindow::AddTrayIcon() {
+  if (tray_added_) return true;
+  ZeroMemory(&tray_data_, sizeof(tray_data_));
+  tray_data_.cbSize = sizeof(NOTIFYICONDATAW);
+  tray_data_.hWnd = GetHandle();
+  tray_data_.uID = kTrayIconId;
+  tray_data_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+  tray_data_.uCallbackMessage = kTrayIconMessage;
+  tray_data_.hIcon =
+      LoadIcon(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDI_APP_ICON));
+  wcsncpy_s(tray_data_.szTip, L"Remoto", _TRUNCATE);
+  tray_added_ = Shell_NotifyIconW(NIM_ADD, &tray_data_) == TRUE;
+  return tray_added_;
+}
+
+void FlutterWindow::UpdateTrayIcon(const std::string& tooltip,
+                                   bool has_viewer) {
+  tray_has_viewer_ = has_viewer;
+  if (!tray_added_) return;
+  std::wstring wide = Utf8ToWide(tooltip);
+  if (wide.empty()) wide = L"Remoto";
+  wcsncpy_s(tray_data_.szTip, wide.c_str(), _TRUNCATE);
+  tray_data_.uFlags = NIF_TIP;
+  Shell_NotifyIconW(NIM_MODIFY, &tray_data_);
+}
+
+void FlutterWindow::RemoveTrayIcon() {
+  if (!tray_added_) return;
+  Shell_NotifyIconW(NIM_DELETE, &tray_data_);
+  tray_added_ = false;
+}
+
+void FlutterWindow::RestoreAndFocus() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  ShowWindow(hwnd, SW_SHOW);
+  ShowWindow(hwnd, SW_RESTORE);
+  SetForegroundWindow(hwnd);
+}
+
+void FlutterWindow::ShowTrayMenu() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  HMENU menu = CreatePopupMenu();
+  if (!menu) return;
+
+  AppendMenuW(menu, MF_STRING, kMenuOpenId, L"Abrir Remoto");
+  if (tray_has_viewer_) {
+    AppendMenuW(menu, MF_STRING, kMenuDisconnectId, L"Desconectar");
+  }
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kMenuQuitId, L"Salir");
+
+  POINT pt{};
+  GetCursorPos(&pt);
+  SetForegroundWindow(hwnd);
+  UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y,
+                            0, hwnd, nullptr);
+  DestroyMenu(menu);
+
+  if (cmd == kMenuOpenId) {
+    RestoreAndFocus();
+    if (tray_channel_) tray_channel_->InvokeMethod("open", nullptr);
+  } else if (cmd == kMenuDisconnectId) {
+    if (tray_channel_) tray_channel_->InvokeMethod("disconnect", nullptr);
+  } else if (cmd == kMenuQuitId) {
+    if (tray_channel_) {
+      tray_channel_->InvokeMethod("quit", nullptr);
+    } else {
+      hide_on_close_ = false;
+      RemoveTrayIcon();
+      DestroyWindow(hwnd);
+    }
+  }
+}
+
 void FlutterWindow::OnDestroy() {
+  RemoveTrayIcon();
+  window_channel_.reset();
+  tray_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -62,6 +233,23 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_CLOSE:
+      if (hide_on_close_) {
+        ShowWindow(hwnd, SW_HIDE);
+        return 0;
+      }
+      break;
+    case kTrayIconMessage:
+      if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK) {
+        RestoreAndFocus();
+        if (tray_channel_) tray_channel_->InvokeMethod("open", nullptr);
+        return 0;
+      }
+      if (lparam == WM_RBUTTONUP) {
+        ShowTrayMenu();
+        return 0;
+      }
+      break;
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
       break;
