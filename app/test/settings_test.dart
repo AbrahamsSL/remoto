@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remoto/core/secrets/secret_store.dart';
 import 'package:remoto/core/settings.dart';
@@ -6,6 +8,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 class FakeStore implements SecretStore {
   final data = <String, String>{};
   bool working = true;
+
+  /// Si está, cada escritura espera a que se complete.
+  Completer<void>? gate;
 
   void _check() {
     if (!working) throw StateError('cerrado');
@@ -19,6 +24,7 @@ class FakeStore implements SecretStore {
 
   @override
   Future<void> write(String key, String value) async {
+    await gate?.future;
     _check();
     data[key] = value;
   }
@@ -90,6 +96,73 @@ void main() {
       throwsStateError,
     );
     expect(s.isPaired('k'), isFalse);
+  });
+
+  group('revocar mientras se guarda otro emparejamiento', () {
+    PairedDevice device(String k) =>
+        PairedDevice(publicKey: k, name: k, since: DateTime(2027));
+    late Settings s;
+    setUp(() async {
+      s = await load();
+      await s.addPaired(device('viejo'));
+      store.gate = Completer();
+    });
+
+    test('si el alta falla, el revocado no vuelve', () async {
+      final adding = s.addPaired(device('nuevo'));
+      final failed = expectLater(adding, throwsStateError);
+      await pumpEventQueue();
+      final revoking = s.revoke('viejo');
+      store.working = false;
+      store.gate!.complete();
+      await Future.wait([failed, revoking]);
+      expect(s.paired, isEmpty);
+      store.working = true;
+      expect((await load()).paired, isEmpty);
+    });
+
+    test('si el alta resulta, tampoco vuelve al reiniciar', () async {
+      final first = store.gate!;
+      final adding = s.addPaired(device('nuevo'));
+      await pumpEventQueue();
+      final revoking = s.revoke('viejo');
+      // Guarda la lista del alta, que aún incluye al revocado, y luego falla.
+      final second = store.gate = Completer();
+      first.complete();
+      await adding;
+      await pumpEventQueue();
+      store.working = false;
+      second.complete();
+      await revoking;
+      store.working = true;
+      store.gate = null;
+      expect(store.data['paired'], contains('viejo'));
+      final again = await load();
+      expect(again.isPaired('viejo'), isFalse);
+      expect(again.isPaired('nuevo'), isTrue);
+    });
+
+    test('revocar al que se está agregando', () async {
+      final adding = s.addPaired(device('nuevo'));
+      await pumpEventQueue();
+      final revoking = s.revoke('nuevo');
+      store.gate!.complete();
+      await Future.wait([adding, revoking]);
+      expect(s.isPaired('nuevo'), isFalse);
+      expect((await load()).isPaired('nuevo'), isFalse);
+      expect((await load()).isPaired('viejo'), isTrue);
+    });
+
+    test('un alta fallida no queda guardada por la siguiente', () async {
+      store.gate = null;
+      store.working = false;
+      final bad = expectLater(s.addPaired(device('malo')), throwsStateError);
+      final good = s.addPaired(device('bueno'));
+      await bad;
+      store.working = true;
+      await good.catchError((_) {});
+      expect((await load()).isPaired('malo'), isFalse);
+    });
   });
 
   test('sin almacén seguro funciona, avisa y migra cuando aparece', () async {
