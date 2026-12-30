@@ -12,7 +12,7 @@ servidor propio, muy liviano, solo los presenta entre sí.
 |-------------|:---:|---|
 | Windows     | Sí | Sí. No alcanza ventanas de administrador, avisos de UAC ni la pantalla de bloqueo |
 | macOS       | Sí | Sí, tras autorizar Grabación de pantalla y Accesibilidad |
-| Linux (X11) | Sí | Sí. Con Wayland no se puede controlar |
+| Linux       | Sí | Sí, con X11 o Wayland. En Wayland el escritorio pide permiso una vez |
 | Android     | Sí | Sí, activando su servicio de Accesibilidad. Android pide aceptar la captura en cada conexión |
 | iPhone/iPad | Sí | No: iOS no lo permite a ninguna app |
 | Navegador   | Sí | No |
@@ -48,8 +48,55 @@ aceptar aquí**. Remoto debe estar abierto y la sesión iniciada en ese equipo.
 
 **Aceptar también ID y clave** permite entrar sin emparejar. Viene desactivado.
 
-En Linux se necesita X11 y PipeWire o PulseAudio. Para compilar:
-`ninja-build libgtk-3-dev libsecret-1-dev libpulse-dev liblzma-dev`.
+En Linux se necesita PipeWire o PulseAudio. Para compilar:
+`ninja-build libgtk-3-dev libsecret-1-dev libpulse-dev libpipewire-0.3-dev liblzma-dev`.
+
+### Linux con Wayland
+
+Remoto usa el portal del escritorio (`xdg-desktop-portal`), que decide qué se
+comparte. Con X11 funciona sin portal; la app elige según la sesión.
+
+1. En KDE: `sudo apt install xdg-desktop-portal xdg-desktop-portal-kde pipewire`.
+   Si faltaba algo, cierra la sesión y vuelve a entrar.
+2. Al activar **Permitir que lo controlen** aparece un aviso con **Autorizar**.
+   Púlsalo y acepta en la ventana de KDE, dejando que recuerde el permiso. Así
+   podrás entrar cuando no estés frente al equipo.
+3. Desactivar el control borra el permiso guardado. También puedes cortar una
+   conexión desde el indicador del escritorio.
+
+El permiso guardado se renueva en cada conexión. Si deja de valer, KDE vuelve a
+preguntar en la pantalla del computador.
+
+Límites conocidos:
+
+- Hasta Plasma 6.7, KDE solo acepta caracteres que existan en la distribución de
+  teclado activa. La ñ y los acentos funcionan con teclado español o
+  latinoamericano; un emoji no se escribe.
+- No alcanza la pantalla de bloqueo ni la de inicio de sesión.
+- Si desconectas un monitor durante una conexión, su imagen puede quedar fija.
+
+#### Comprobarlo en tu equipo
+
+La integración se probó con un portal simulado, no con un escritorio KDE real.
+Estos son los puntos por revisar:
+
+1. `echo $XDG_SESSION_TYPE` responde `wayland`.
+2. **Autorizar** muestra una sola ventana de KDE, y al aceptar desaparece el
+   aviso de Remoto.
+3. Al conectar desde el teléfono se ve la pantalla sin otra pregunta.
+4. El cursor llega a las cuatro esquinas, también con la pantalla escalada
+   (125 % o 150 %) y en cada monitor.
+5. En un editor, escribir `ñÑ áéíóú ü ¿¡ @ # € { }` da exactamente eso.
+6. La rueda avanza a una velocidad normal.
+7. Activar el modo avión apenas se pulsa conectar, volver y conectar de nuevo no
+   muestra otra pregunta en el computador.
+8. Cerrar Remoto, reiniciar el computador y conectar no vuelve a preguntar.
+9. Dejar de compartir desde el indicador de KDE corta la conexión en el teléfono.
+10. Desactivar **Permitir que lo controlen** y activarlo vuelve a pedir permiso.
+
+Si algo falla, ejecuta `./remoto` desde una terminal, repite el paso y guarda lo
+que imprima, junto con `plasmashell --version` y
+`journalctl --user -b -u xdg-desktop-portal -u plasma-xdg-desktop-portal-kde`.
 
 ## Usarlo desde internet
 
