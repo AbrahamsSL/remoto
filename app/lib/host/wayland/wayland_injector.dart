@@ -110,6 +110,8 @@ class WaylandInjector extends Injector {
   final PortalTokenStore _tokens;
 
   WaylandShare? _share;
+  final _portals = <PortalSession>{};
+  Future<void>? _closing;
   bool _available = false;
 
   /// El usuario autorizó sin dejar que se recuerde.
@@ -140,14 +142,17 @@ class WaylandInjector extends Injector {
 
   @override
   Future<void> openPermissionSettings() async {
-    if (_share != null) return;
+    if (_share != null || _closing != null) return;
+    final portal = PortalSession.start(_bus, _tokens);
+    _portals.add(portal);
     try {
-      final portal = PortalSession.start(_bus, _tokens);
       await portal.ready;
       await portal.close();
       _askEachTime = !_settings.hasPortalToken;
     } on PortalException catch (e) {
       debugPrint('No se autorizó: $e');
+    } finally {
+      _portals.remove(portal);
     }
   }
 
@@ -156,36 +161,48 @@ class WaylandInjector extends Injector {
 
   @override
   Future<ScreenShare> openScreens({required Future<void> cancelled}) async {
+    if (_closing != null) {
+      throw const CaptureException('Cancelado.', code: 'portal_denied');
+    }
     final portal = PortalSession.start(_bus, _tokens);
+    _portals.add(portal);
     unawaited(cancelled.then((_) => portal.close()));
     try {
-      await portal.ready;
-    } on PortalException catch (e) {
-      debugPrint('$e');
-      throw CaptureException(
-        '$e',
-        code: switch (e.error) {
-          PortalError.denied => 'portal_denied',
-          PortalError.missing => 'portal_missing',
-          PortalError.failed => 'capture',
-        },
-      );
-    }
-    try {
-      final keymap = await _native.keymap();
-      final kde = await KdeDesktop.connect(_bus);
-      final share = WaylandShare._(
-        portal,
-        _native,
-        keymap,
-        kde,
-        onClose: _forget,
-      );
-      _stream = portal.streams.first;
-      return _share = share;
-    } catch (_) {
-      await portal.close();
-      rethrow;
+      try {
+        await portal.ready;
+      } on PortalException catch (e) {
+        debugPrint('$e');
+        throw CaptureException(
+          '$e',
+          code: switch (e.error) {
+            PortalError.denied => 'portal_denied',
+            PortalError.missing => 'portal_missing',
+            PortalError.failed => 'capture',
+          },
+        );
+      }
+      if (_closing != null) {
+        await portal.close();
+        throw const CaptureException('Cancelado.', code: 'portal_denied');
+      }
+      try {
+        final keymap = await _native.keymap();
+        final kde = await KdeDesktop.connect(_bus);
+        final share = WaylandShare._(
+          portal,
+          _native,
+          keymap,
+          kde,
+          onClose: _forget,
+        );
+        _stream = portal.streams.first;
+        return _share = share;
+      } catch (_) {
+        await portal.close();
+        rethrow;
+      }
+    } finally {
+      _portals.remove(portal);
     }
   }
 
@@ -273,8 +290,23 @@ class WaylandInjector extends Injector {
   }
 
   @override
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
+    final share = _share;
+    _share = null;
+    if (share != null) await share.close();
+    final portals = _portals.toList();
+    for (final p in portals) {
+      await p.close();
+    }
+    await Future.wait([for (final p in portals) p.ready.catchError((_) {})]);
+    await _bus.close();
+  }
+
+  @override
   void dispose() {
-    unawaited((_share?.close() ?? Future.value()).then((_) => _bus.close()));
+    unawaited(close());
   }
 }
 

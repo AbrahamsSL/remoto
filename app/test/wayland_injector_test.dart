@@ -242,4 +242,35 @@ void main() {
     await expectLater(open(), throwsA(isA<PlatformException>()));
     expect(portal.openSessions, isEmpty);
   });
+
+  test(
+    'close espera a guardar el nuevo restore_token antes de cerrar D-Bus',
+    () async {
+      final testBus = portal.connect();
+      final testInjector = WaylandInjector(testBus, native, settings);
+      await testInjector.openPermissionSettings();
+      expect(portal.dialogs, 1);
+      expect(await settings.readPortalToken(), 'permiso-1');
+
+      portal.startGate = Completer();
+      final opening = testInjector.openScreens(cancelled: never);
+      while (portal.starts < 2) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+
+      final closing = testInjector.close();
+      await pumpEventQueue();
+      portal.startGate!.complete();
+      await expectLater(opening, refuses('portal_denied'));
+      await closing;
+      expect(await settings.readPortalToken(), 'permiso-2');
+      expect(portal.openSessions, isEmpty);
+
+      // Una sesión nueva reutiliza el permiso guardado sin volver a preguntar.
+      portal.startGate = null;
+      final share = await open();
+      expect(portal.dialogs, 1);
+      await share.close();
+    },
+  );
 }

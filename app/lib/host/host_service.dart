@@ -28,8 +28,10 @@ class PendingRequest {
 /// Mantiene este equipo disponible y atiende una conexión a la vez.
 class HostService extends ChangeNotifier {
   /// [injector] reemplaza al del sistema, para no depender del escritorio.
-  HostService(this.settings, {bool Function()? audioReady, this._injector})
-    : audioReady = audioReady ?? (() => audioAvailable) {
+  HostService(this.settings, {bool Function()? audioReady, Injector? injector})
+    : audioReady = audioReady ?? (() => audioAvailable),
+      _injector = injector,
+      _injectorReady = injector != null {
     settings.addListener(_onSettings);
     _onSettings();
   }
@@ -42,9 +44,15 @@ class HostService extends ChangeNotifier {
   static bool get supported =>
       !kIsWeb && defaultTargetPlatform != TargetPlatform.iOS;
 
-  final Injector? _injector;
-  late final Injector? injector =
-      _injector ?? (supported ? Injector.create(settings) : null);
+  Injector? _injector;
+  bool _injectorReady;
+  Injector? get injector {
+    if (!_injectorReady) {
+      _injectorReady = true;
+      _injector = supported ? Injector.create(settings) : null;
+    }
+    return _injector;
+  }
 
   HostStatus status = HostStatus.off;
   PendingRequest? pending;
@@ -231,13 +239,36 @@ class HostService extends ChangeNotifier {
     }
   }
 
+  Future<void>? _shuttingDown;
+
+  /// Cierra sesiones activas o en curso, el enlace con el servidor y el
+  /// inyector antes de terminar la app.
+  Future<void> shutdown() => _shuttingDown ??= _shutdown();
+
+  Future<void> _shutdown() async {
+    settings.removeListener(_onSettings);
+    _run++;
+    invite?.cancel();
+    invite = null;
+    pending?.answer(false);
+    _signaling?.close();
+    _signaling = null;
+    final sessions = _sessions.values.toList();
+    await Future.wait([for (final s in sessions) s.close()]);
+    await _injector?.close();
+  }
+
   @override
   void dispose() {
     settings.removeListener(_onSettings);
     _run++;
+    invite?.cancel();
+    invite = null;
+    pending?.answer(false);
     _signaling?.close();
+    _signaling = null;
     _endAll();
-    injector?.dispose();
+    _injector?.dispose();
     super.dispose();
   }
 }

@@ -11,33 +11,51 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 class _MemStore implements SecretStore {
   final _data = <String, String>{};
+  Completer<void>? writeGate;
   @override
   Future<String?> read(String key) async => _data[key];
   @override
-  Future<void> write(String key, String value) async => _data[key] = value;
+  Future<void> write(String key, String value) async {
+    await writeGate?.future;
+    _data[key] = value;
+  }
+
   @override
   Future<void> delete(String key) async => _data.remove(key);
 }
 
 class _FakeWindow implements WindowDriver {
+  _FakeWindow({this.log});
+
+  final List<String>? log;
   bool hideOnClose = false;
   int showCalls = 0;
   int exitCalls = 0;
 
   @override
-  Future<void> setHideOnClose(bool hide) async => hideOnClose = hide;
+  Future<void> setHideOnClose(bool hide) async {
+    hideOnClose = hide;
+    log?.add('hideOnClose:$hide');
+  }
 
   @override
-  Future<void> showWindow() async => showCalls++;
+  Future<void> showWindow() async {
+    showCalls++;
+    log?.add('show');
+  }
 
   @override
-  Future<void> exitApp() async => exitCalls++;
+  Future<void> exitApp() async {
+    exitCalls++;
+    log?.add('exit');
+  }
 }
 
 class _FakeTray implements TrayDriver {
-  _FakeTray({required this.available});
+  _FakeTray({required this.available, this.log});
 
   final bool available;
+  final List<String>? log;
   VoidCallback? onOpen;
   VoidCallback? onDisconnect;
   VoidCallback? onQuit;
@@ -60,14 +78,21 @@ class _FakeTray implements TrayDriver {
   Future<void> update(TrayState state) async => updates.add(state);
 
   @override
-  Future<void> dispose() async => disposeCalls++;
+  Future<void> dispose() async {
+    disposeCalls++;
+    log?.add('tray.dispose');
+  }
 }
 
 class _TestHostService extends HostService {
-  _TestHostService(super.settings) : super(audioReady: () => true);
+  _TestHostService(super.settings, {this.log}) : super(audioReady: () => true);
 
+  final List<String>? log;
   String? fakeViewer;
   int disconnectCalls = 0;
+  int shutdownCalls = 0;
+  Completer<void>? shutdownGate;
+  bool failShutdown = false;
 
   @override
   String? get connectedTo => fakeViewer;
@@ -77,6 +102,16 @@ class _TestHostService extends HostService {
     disconnectCalls++;
     fakeViewer = null;
     notifyListeners();
+  }
+
+  @override
+  Future<void> shutdown() async {
+    shutdownCalls++;
+    log?.add('host.shutdown:start');
+    if (failShutdown) throw StateError('fallo al cerrar');
+    await shutdownGate?.future;
+    await super.shutdown();
+    log?.add('host.shutdown:done');
   }
 
   void setViewer(String? name) {
@@ -244,5 +279,82 @@ void main() {
     expect(idle.length, 22 * 22 * 4);
     expect(active.length, 22 * 22 * 4);
     expect(active, isNot(equals(idle)));
+  });
+
+  test(
+    'Salir espera a cerrar sesiones y guardar ajustes antes de terminar',
+    () async {
+      SharedPreferences.setMockInitialValues({'hosting': true});
+      final store = _MemStore();
+      final settings = await Settings.load(store: store);
+      final log = <String>[];
+      final host = _TestHostService(settings, log: log)
+        ..shutdownGate = Completer<void>();
+      final window = _FakeWindow(log: log);
+      final tray = _FakeTray(available: true, log: log);
+      final controller = TrayController(
+        settings: settings,
+        host: host,
+        window: window,
+        tray: tray,
+      );
+
+      await controller.start();
+      log.clear();
+
+      store.writeGate = Completer<void>();
+      final writing = settings.writePortalToken('tok-nuevo');
+      final quitting = controller.quit();
+      await pumpEventQueue();
+
+      expect(host.shutdownCalls, 1);
+      expect(tray.disposeCalls, 0);
+      expect(window.exitCalls, 0);
+
+      host.shutdownGate!.complete();
+      await pumpEventQueue();
+      expect(tray.disposeCalls, 0);
+      expect(window.exitCalls, 0);
+
+      store.writeGate!.complete();
+      await Future.wait([writing, quitting]);
+
+      expect(store._data['portal_token'], 'tok-nuevo');
+      expect(window.hideOnClose, isFalse);
+      expect(tray.disposeCalls, 1);
+      expect(window.exitCalls, 1);
+      expect(log, [
+        'host.shutdown:start',
+        'host.shutdown:done',
+        'hideOnClose:false',
+        'tray.dispose',
+        'exit',
+      ]);
+
+      host.dispose();
+    },
+  );
+
+  test('Salir termina la app aunque falle el cierre de sesiones', () async {
+    final (settings, host) = await createDeps(hosting: true);
+    host.failShutdown = true;
+    final window = _FakeWindow();
+    final tray = _FakeTray(available: true);
+    final controller = TrayController(
+      settings: settings,
+      host: host,
+      window: window,
+      tray: tray,
+    );
+
+    await controller.start();
+    await controller.quit();
+
+    expect(host.shutdownCalls, 1);
+    expect(window.hideOnClose, isFalse);
+    expect(tray.disposeCalls, 1);
+    expect(window.exitCalls, 1);
+
+    host.dispose();
   });
 }

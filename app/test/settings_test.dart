@@ -236,5 +236,33 @@ void main() {
       expect(plainStore.hasPortalToken, isFalse);
       expect(await plain(), isNot(contains('plain_portal_token')));
     });
+
+    test('flush espera escrituras en curso y tolera fallos', () async {
+      final s = await load();
+      await s.setHosting(true);
+      store.gate = Completer();
+      final saving = s.writePortalToken('p2');
+      var flushed = false;
+      final waiting = s.flush().then((_) => flushed = true);
+      await pumpEventQueue();
+      expect(flushed, isFalse);
+      store.gate!.complete();
+      await Future.wait([saving, waiting]);
+      expect(flushed, isTrue);
+      expect(store.data['portal_token'], 'p2');
+
+      store.gate = Completer();
+      store.working = false;
+      final failing = expectLater(
+        s.addPaired(
+          PairedDevice(publicKey: 'k', name: 'X', since: DateTime(2027)),
+        ),
+        throwsStateError,
+      );
+      await pumpEventQueue();
+      final waitingAfterError = s.flush();
+      store.gate!.complete();
+      await Future.wait([failing, waitingAfterError]);
+    });
   });
 }

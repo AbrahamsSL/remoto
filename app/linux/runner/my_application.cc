@@ -11,9 +11,33 @@ struct _MyApplication {
   GtkWindow* main_window;
   FlMethodChannel* window_channel;
   gboolean hide_on_close;
+  gboolean window_created;
+  guint quit_idle_id;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+static void cancel_pending_quit(MyApplication* self) {
+  if (self->quit_idle_id != 0) {
+    g_source_remove(self->quit_idle_id);
+    self->quit_idle_id = 0;
+  }
+}
+
+static void cleanup_channels(MyApplication* self) {
+  if (self->window_channel != nullptr) {
+    fl_method_channel_set_method_call_handler(self->window_channel, nullptr,
+                                              nullptr, nullptr);
+    g_clear_object(&self->window_channel);
+  }
+  wayland_channel_unregister();
+}
+
+static void window_destroy_cb(GtkWidget* /*widget*/, gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  cancel_pending_quit(self);
+  cleanup_channels(self);
+}
 
 // Al cerrar la ventana: ocultar si el equipo está compartiendo con bandeja
 // activa; en caso contrario dejar que cierre normalmente.
@@ -32,6 +56,7 @@ static gboolean window_delete_event_cb(GtkWidget* widget,
 // que todavía espera la respuesta.
 static gboolean quit_cb(gpointer user_data) {
   MyApplication* self = MY_APPLICATION(user_data);
+  self->quit_idle_id = 0;
   if (self->main_window != nullptr) {
     gtk_widget_destroy(GTK_WIDGET(self->main_window));
   }
@@ -60,7 +85,9 @@ static void window_method_call_cb(FlMethodChannel* /*channel*/,
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
   } else if (strcmp(method, "quit") == 0) {
     self->hide_on_close = FALSE;
-    g_idle_add(quit_cb, self);
+    if (self->quit_idle_id == 0) {
+      self->quit_idle_id = g_idle_add(quit_cb, self);
+    }
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(nullptr));
   } else {
     response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
@@ -90,10 +117,12 @@ static void my_application_activate(GApplication* application) {
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
   self->main_window = window;
+  self->window_created = TRUE;
   g_object_add_weak_pointer(G_OBJECT(window),
                             reinterpret_cast<gpointer*>(&self->main_window));
   g_signal_connect(window, "delete-event", G_CALLBACK(window_delete_event_cb),
                    self);
+  g_signal_connect(window, "destroy", G_CALLBACK(window_destroy_cb), self);
   gtk_window_set_default_size(window, 1280, 720);
 
   // If you want to use a header bar, uncomment the following lines.
@@ -179,9 +208,12 @@ static void my_application_startup(GApplication* application) {
 
 // Implements GApplication::shutdown.
 static void my_application_shutdown(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application shutdown.
+  MyApplication* self = MY_APPLICATION(application);
+  cancel_pending_quit(self);
+  cleanup_channels(self);
+  if (self->main_window != nullptr) {
+    gtk_widget_destroy(GTK_WIDGET(self->main_window));
+  }
 
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }
@@ -189,7 +221,8 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
-  g_clear_object(&self->window_channel);
+  cancel_pending_quit(self);
+  cleanup_channels(self);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
@@ -215,4 +248,8 @@ MyApplication* my_application_new() {
   return MY_APPLICATION(g_object_new(my_application_get_type(),
                                      "application-id", APPLICATION_ID, "flags",
                                      G_APPLICATION_DEFAULT_FLAGS, nullptr));
+}
+
+gboolean my_application_created_window(MyApplication* self) {
+  return self->window_created;
 }

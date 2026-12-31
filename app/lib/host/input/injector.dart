@@ -45,5 +45,8 @@ abstract class Injector {
   /// Botones de navegación de Android: back, home, recents.
   void nav(String action) {}
 
+  /// Cierra sesiones y conexiones pendientes antes de terminar la app.
+  Future<void> close() async => dispose();
+
   void dispose() {}
 }

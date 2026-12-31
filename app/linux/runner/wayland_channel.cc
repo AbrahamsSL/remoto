@@ -85,6 +85,8 @@ struct State {
   int listener = -1;
   std::string directory, path;
 
+  ~State() { CloseListener(); }
+
   void CloseListener() {
     if (listener >= 0) close(listener);
     listener = -1;
@@ -281,12 +283,24 @@ void OnCall(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   }
 }
 
+void DestroyState(gpointer data) { delete static_cast<State*>(data); }
+
 }  // namespace
 
 void wayland_channel_register(FlBinaryMessenger* messenger) {
+  wayland_channel_unregister();
   auto* state = new State;
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
   g_channel = fl_method_channel_new(messenger, "cl.remoto/wayland",
                                     FL_METHOD_CODEC(codec));
-  fl_method_channel_set_method_call_handler(g_channel, OnCall, state, nullptr);
+  fl_method_channel_set_method_call_handler(g_channel, OnCall, state,
+                                            DestroyState);
+}
+
+void wayland_channel_unregister() {
+  if (g_channel == nullptr) return;
+  FlMethodChannel* channel = g_channel;
+  g_channel = nullptr;
+  fl_method_channel_set_method_call_handler(channel, nullptr, nullptr, nullptr);
+  g_object_unref(channel);
 }

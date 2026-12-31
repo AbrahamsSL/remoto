@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -197,17 +198,33 @@ class Settings extends ChangeNotifier {
     await _prefs.setString('plain_$key', value);
   }
 
-  Future<void> _set(Future<Object?> write) async {
+  final _pendingWrites = <Future<void>>{};
+
+  Future<T> _track<T>(Future<T> write) {
+    final done = write.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    _pendingWrites.add(done);
+    unawaited(done.whenComplete(() => _pendingWrites.remove(done)));
+    return write;
+  }
+
+  /// Espera a que terminen las escrituras de preferencias o secretos en curso.
+  Future<void> flush() async {
+    while (_pendingWrites.isNotEmpty) {
+      await Future.wait(_pendingWrites.toList());
+    }
+  }
+
+  Future<void> _set(Future<Object?> write) => _track(() async {
     await write;
     notifyListeners();
-  }
+  }());
 
   Future<void> setServer(String v) => _set(_prefs.setString('server', v));
   Future<void> setDeviceName(String v) => _set(_prefs.setString('name', v));
-  Future<void> setHosting(bool v) async {
+  Future<void> setHosting(bool v) => _track(() async {
     await _set(_prefs.setBool('hosting', v));
     if (!v) await writePortalToken(null);
-  }
+  }());
 
   Future<void> setAllowAccessKey(bool v) =>
       _set(_prefs.setBool('allow_key', v));
@@ -252,7 +269,10 @@ class Settings extends ChangeNotifier {
 
   /// `null` lo borra. Nunca queda fuera del almacén seguro: si no se puede
   /// guardar ahí, el escritorio volverá a preguntar.
-  Future<void> writePortalToken(String? token) async {
+  Future<void> writePortalToken(String? token) =>
+      _track(_writePortalToken(token));
+
+  Future<void> _writePortalToken(String? token) async {
     // Apagar el control puede coincidir con el fin de una autorización.
     final keep = token != null && hosting && secureStorageWorks;
     try {
@@ -282,21 +302,23 @@ class Settings extends ChangeNotifier {
   /// que siempre se pueden escribir, para que una revocación nunca se pierda.
   List<String> get _revoked => _prefs.getStringList('revoked') ?? const [];
 
-  Future<void> addPaired(PairedDevice d) => _inTurn(() async {
-    paired = [d, ...paired.where((e) => e.publicKey != d.publicKey)];
-    try {
-      await _savePaired();
-    } catch (_) {
-      // Sin guardar no hay alta: no dejarlo autorizado solo en memoria. Se
-      // quita solo este, porque otro pudo revocarse mientras se guardaba.
-      paired = paired.where((e) => e.publicKey != d.publicKey).toList();
-      notifyListeners();
-      rethrow;
-    }
-  });
+  Future<void> addPaired(PairedDevice d) => _track(
+    _inTurn(() async {
+      paired = [d, ...paired.where((e) => e.publicKey != d.publicKey)];
+      try {
+        await _savePaired();
+      } catch (_) {
+        // Sin guardar no hay alta: no dejarlo autorizado solo en memoria. Se
+        // quita solo este, porque otro pudo revocarse mientras se guardaba.
+        paired = paired.where((e) => e.publicKey != d.publicKey).toList();
+        notifyListeners();
+        rethrow;
+      }
+    }),
+  );
 
   /// Rige de inmediato, y también tras reiniciar aunque el almacén falle.
-  Future<void> revoke(String publicKey) async {
+  Future<void> revoke(String publicKey) => _track(() async {
     paired = paired.where((d) => d.publicKey != publicKey).toList();
     notifyListeners();
     await _prefs.setStringList('revoked', {..._revoked, publicKey}.toList());
@@ -305,7 +327,7 @@ class Settings extends ChangeNotifier {
     } catch (e) {
       debugPrint('La revocación quedó anotada en las preferencias: $e');
     }
-  }
+  }());
 
   Future<void> _turn = Future.value();
 

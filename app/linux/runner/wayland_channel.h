@@ -10,4 +10,7 @@
 // Habría que dar permiso dos veces, una para ver y otra para controlar.
 void wayland_channel_register(FlBinaryMessenger* messenger);
 
+// Detiene capturas pendientes, cierra el socket temporal y libera el canal.
+void wayland_channel_unregister();
+
 #endif  // RUNNER_WAYLAND_CHANNEL_H_

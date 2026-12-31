@@ -18,4 +18,12 @@ G_DECLARE_FINAL_TYPE(MyApplication,
  */
 MyApplication* my_application_new();
 
+/**
+ * my_application_created_window:
+ *
+ * Indica si esta instancia creó la ventana principal (GTK/EGL), a diferencia de
+ * una invocación secundaria de instancia única.
+ */
+gboolean my_application_created_window(MyApplication* self);
+
 #endif  // FLUTTER_MY_APPLICATION_H_

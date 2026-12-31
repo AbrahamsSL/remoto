@@ -167,7 +167,8 @@ class TrayController {
     _quitting = true;
     settings.removeListener(_sync);
     host.removeListener(_sync);
-    host.disconnectViewer();
+    await _safe(() => host.shutdown().timeout(const Duration(seconds: 7)));
+    await _safe(() => settings.flush().timeout(const Duration(seconds: 3)));
     await _safe(() => window.setHideOnClose(false));
     await _safe(() => tray.dispose());
     await _safe(() => window.exitApp());
