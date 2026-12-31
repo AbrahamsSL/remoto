@@ -12,7 +12,16 @@ import '../core/settings.dart';
 import '../core/signaling.dart';
 import '../core/video_quality.dart';
 
-enum ViewerPhase { connecting, waiting, connected, ended }
+enum ViewerPhase { connecting, waiting, login, connected, ended }
+
+/// Cómo se deja una sesión al salir.
+enum LeaveMode {
+  /// Se vuelve sin contraseña y sin que nadie acepte allá.
+  rest,
+
+  /// Para volver hay que dar usuario y contraseña.
+  lock,
+}
 
 class RemoteInfo {
   RemoteInfo(Json j)
@@ -20,12 +29,20 @@ class RemoteInfo {
       os = '${j['os']}',
       problem = j['problem'] as String?,
       monitor = '${j['monitor']}',
+      canLeave = j['leave'] == true,
+      hasLogin = j['login'] == true,
       monitors = [
         for (final m in j['monitors'] as List)
           (id: '${(m as Map)['id']}', name: '${m['name']}'),
       ];
 
   final String name, os, monitor;
+
+  /// Si el otro equipo sabe dejar la sesión en reposo o cortarla.
+  final bool canLeave;
+
+  /// Si allá hay un usuario y contraseña creados.
+  final bool hasLogin;
 
   /// Por qué solo se puede mirar, si es el caso.
   final String? problem;
@@ -108,6 +125,13 @@ class ViewerSession extends ChangeNotifier {
         'No se pudo comprobar la identidad de este dispositivo. La conexión se '
         'canceló por seguridad.',
     'key': 'La clave de acceso no es correcta.',
+    'login': 'Usuario o contraseña incorrectos.',
+    'login_rate':
+        'Demasiadas contraseñas equivocadas. Espera unos minutos antes de '
+        'volver a intentar.',
+    'login_missing':
+        'La sesión está cortada y el otro equipo ya no tiene usuario y '
+        'contraseña. Créalos allá o empareja de nuevo con el código QR.',
     'denied': 'El otro equipo rechazó la conexión o ya está en uso.',
     'busy': 'El otro equipo tiene demasiados intentos en curso.',
     'rate': 'Demasiados intentos seguidos. Espera un minuto.',
@@ -194,6 +218,8 @@ class ViewerSession extends ChangeNotifier {
         });
         phase = ViewerPhase.waiting;
         notifyListeners();
+      case 'login':
+        await _onLoginRequest(m);
       case 'fail':
         _end(errors[m['code']] ?? 'El otro equipo no pudo conectarse.');
       case 'answer' when !_remoteSet && _pc != null:
@@ -227,6 +253,72 @@ class ViewerSession extends ChangeNotifier {
             ? await _pc?.addCandidate(candidate)
             : _candidates.add(candidate);
     }
+  }
+
+  Json? _loginRequest;
+
+  /// El intento anterior no sirvió.
+  bool loginWrong = false;
+
+  Future<void> _onLoginRequest(Json m) async {
+    final auth = _auth;
+    if (auth == null || _remoteSet) return;
+    if (!await auth.verifyLoginRequest(m)) {
+      return _end(
+        'No se pudo comprobar la identidad del otro equipo. La conexión se '
+        'canceló por seguridad.',
+      );
+    }
+    if (phase == ViewerPhase.ended) return;
+    _loginRequest = m;
+    loginWrong = m['wrong'] == true;
+    phase = ViewerPhase.login;
+    _timeout?.cancel();
+    _timeout = Timer(const Duration(minutes: 3), () {
+      _end('Pasó demasiado tiempo sin escribir la contraseña.');
+    });
+    notifyListeners();
+  }
+
+  /// Responde a la petición en curso. La contraseña no sale de este equipo.
+  Future<void> submitLogin(String user, String password) async {
+    final request = _loginRequest, auth = _auth;
+    if (request == null || auth == null || phase != ViewerPhase.login) return;
+    _loginRequest = null;
+    phase = ViewerPhase.connecting;
+    notifyListeners();
+    try {
+      final key = await compute(deriveLoginKey, (
+        user: user,
+        password: password,
+        deviceId: deviceId,
+        salt: request['salt'] as String,
+      ));
+      final answer = await auth.loginMessage(request, key);
+      if (phase == ViewerPhase.ended || _disposed) return;
+      _timeout?.cancel();
+      _timeout = Timer(const Duration(seconds: 30), () {
+        _end('El otro equipo no respondió a tiempo.', retry: true);
+      });
+      _signaling!.signal(_sid!, {'k': 'login', ...answer});
+    } catch (e) {
+      debugPrint('Al responder con la contraseña: $e');
+      _end('No se pudo establecer la conexión.');
+    }
+  }
+
+  Completer<bool>? _left;
+
+  /// Pide al otro equipo dejar la sesión en reposo o cortarla. `true` solo si
+  /// lo confirmó.
+  Future<bool> leave(LeaveMode mode) async {
+    if (phase != ViewerPhase.connected) return false;
+    final left = _left = Completer<bool>();
+    send({'t': 'leave', 'mode': mode.name});
+    return left.future.timeout(
+      const Duration(seconds: 5),
+      onTimeout: () => false,
+    );
   }
 
   Future<bool> _verifyHost(String sdp, Json m) async {
@@ -343,9 +435,17 @@ class ViewerSession extends ChangeNotifier {
       case 'info':
         info = RemoteInfo(m);
         notifyListeners();
+      case 'left':
+        _finishLeave(m['ok'] == true);
       case 'clip' when m['s'] is String:
         onClipboard?.call(m['s'] as String);
     }
+  }
+
+  void _finishLeave(bool ok) {
+    final left = _left;
+    _left = null;
+    if (left != null && !left.isCompleted) left.complete(ok);
   }
 
   void setQuality(VideoQuality next) {
@@ -399,6 +499,7 @@ class ViewerSession extends ChangeNotifier {
 
   void _end(String message, {bool retry = false}) {
     if (phase == ViewerPhase.ended || _disposed) return;
+    _finishLeave(false);
     phase = ViewerPhase.ended;
     error = message;
     retryable = retry;

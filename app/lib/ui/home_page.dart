@@ -13,6 +13,7 @@ import '../viewer/pairing_page.dart';
 import '../viewer/viewer_page.dart';
 import '../viewer/viewer_session.dart';
 import 'invite_dialog.dart';
+import 'login_dialog.dart';
 import 'request_card.dart';
 
 class HomePage extends StatelessWidget {
@@ -95,6 +96,9 @@ class HomePage extends StatelessWidget {
 
 String _date(DateTime d) =>
     '${'${d.day}'.padLeft(2, '0')}-${'${d.month}'.padLeft(2, '0')}-${d.year}';
+
+String _time(DateTime d) =>
+    '${'${d.hour}'.padLeft(2, '0')}:${'${d.minute}'.padLeft(2, '0')}';
 
 class _Section extends StatelessWidget {
   const _Section({required this.title, required this.children});
@@ -352,6 +356,18 @@ class _ShareCard extends StatelessWidget {
               onPressed: host.disconnectViewer,
             ),
           ),
+        for (final r in host.resting)
+          if (viewer == null || r.name != viewer)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: _Notice(
+                text:
+                    '${r.name} dejó su sesión en reposo. Puede volver sin que '
+                    'nadie acepte aquí hasta las ${_time(r.until)}.',
+                action: 'Terminar reposo',
+                onPressed: () => host.endRest(r.key),
+              ),
+            ),
         if (settings.hosting) ...[
           _PermissionNotice(host: host),
           const SizedBox(height: 12),
@@ -375,12 +391,45 @@ class _ShareCard extends StatelessWidget {
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.smartphone),
               title: Text(d.name),
-              subtitle: Text('Desde el ${_date(d.since)}'),
+              subtitle: Text(
+                settings.isLocked(d.publicKey)
+                    ? 'Sesión cortada: pedirá usuario y contraseña'
+                    : 'Desde el ${_date(d.since)}',
+              ),
               trailing: TextButton(
                 onPressed: () => settings.revoke(d.publicKey),
                 child: const Text('Revocar'),
               ),
             ),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Usuario y contraseña'),
+            subtitle: Text(
+              settings.login == null
+                  ? 'Créalos para poder exigirlos al cortar la sesión desde el '
+                        'celular.'
+                  : 'Usuario: ${settings.login!.user}. Se piden después de '
+                        'cortar la sesión.',
+            ),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (settings.login != null)
+                  IconButton(
+                    tooltip: 'Quitar usuario y contraseña',
+                    onPressed: () => _confirmNoLogin(context),
+                    icon: const Icon(Icons.delete_outline),
+                  ),
+                TextButton(
+                  onPressed: () => showDialog<void>(
+                    context: context,
+                    builder: (_) => LoginDialog(settings: settings),
+                  ),
+                  child: Text(settings.login == null ? 'Crear' : 'Cambiar'),
+                ),
+              ],
+            ),
+          ),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             value: settings.unattended,
@@ -426,6 +475,30 @@ class _ShareCard extends StatelessWidget {
         ],
       ],
     );
+  }
+
+  Future<void> _confirmNoLogin(BuildContext context) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('¿Quitar usuario y contraseña?'),
+        content: const Text(
+          'Los dispositivos autorizados que cortaron su sesión volverán a '
+          'entrar sin escribirlos.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Quitar'),
+          ),
+        ],
+      ),
+    );
+    if (ok ?? false) await settings.setLogin(null);
   }
 
   Future<void> _confirmNewKey(BuildContext context) async {

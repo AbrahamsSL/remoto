@@ -6,6 +6,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remoto/core/settings.dart';
 import 'package:remoto/core/signaling.dart';
+import 'package:remoto/host/capture.dart';
 import 'package:remoto/host/host_service.dart';
 import 'package:remoto/host/host_session.dart';
 import 'package:remoto_protocol/pairing.dart';
@@ -16,6 +17,13 @@ import 'input_test.dart' show FakeInjector;
 import 'settings_test.dart' show FakeStore;
 
 const _sdp = 'v=0\r\na=fingerprint:sha-256 AA\r\n';
+
+/// Llega hasta pedir la pantalla, que en las pruebas no existe.
+class NoScreen extends FakeInjector {
+  @override
+  Future<ScreenShare> openScreens({required Future<void> cancelled}) async =>
+      throw const CaptureException('sin pantalla');
+}
 
 /// Un celular mínimo que habla con el computador a través del servidor real.
 class Phone {
@@ -90,11 +98,7 @@ void main() {
     url = 'ws://127.0.0.1:${server.port}/ws';
     SharedPreferences.setMockInitialValues({'server': url, 'hosting': true});
     settings = await Settings.load(store: FakeStore());
-    host = HostService(
-      settings,
-      audioReady: () => true,
-      injector: FakeInjector(),
-    );
+    host = HostService(settings, audioReady: () => true, injector: NoScreen());
     key = await Ed25519Signer.fromSeed(Ed25519Signer.newSeed());
     await until(() => host.status == HostStatus.online);
   });
@@ -238,5 +242,176 @@ void main() {
     p = await phone();
     p.send('offer', legacy);
     expect((await p.next())['code'], 'key');
+  });
+
+  // ---- Reposo, corte y contraseña ----
+
+  Future<void> createLogin() async => settings.setLogin(
+    LoginCredentials.create((
+      user: 'Ana',
+      password: 'correcta-1',
+      deviceId: settings.deviceId,
+    )),
+  );
+
+  /// Contesta una petición de contraseña y devuelve lo que sigue.
+  Future<Json> login(Phone p, Json request, String password) async {
+    expect(request['k'], 'login');
+    expect(await p.auth.verifyLoginRequest(request), isTrue);
+    final key = deriveLoginKey((
+      user: 'ana',
+      password: password,
+      deviceId: settings.deviceId,
+      salt: request['salt'] as String,
+    ));
+    p.send('login', await p.auth.loginMessage(request, key));
+    return p.next();
+  }
+
+  Future<(Phone, Json)> offer() async {
+    final p = await phone();
+    p.send('offer', await p.auth.connectMessage(_sdp));
+    return (p, await p.next());
+  }
+
+  /// Una sesión ya conectada del celular emparejado.
+  Future<HostSession> connected() async {
+    final ws = await Signaling.connect(url);
+    addTearDown(ws.close);
+    final s = HostSession(service: host, signaling: ws, sid: 's')
+      ..viewerKey = key.publicKey
+      ..viewerName = 'Celular'
+      ..verified = true
+      ..connected = true;
+    host.activate(s);
+    return s;
+  }
+
+  test('cortar exige usuario y contraseña, y con ellos basta', () async {
+    await trust();
+    await createLogin();
+    final s = await connected();
+    s.onControl({'t': 'leave', 'mode': 'lock'});
+    await until(() => settings.isLocked(key.publicKey));
+    // Cierra sola si el celular no alcanza a hacerlo.
+    await until(() => host.connectedTo == null);
+
+    var (p, r) = await offer();
+    r = await login(p, r, 'incorrecta');
+    expect(r['wrong'], isTrue);
+    expect(settings.isLocked(key.publicKey), isTrue);
+    r = await login(p, r, 'correcta-1');
+    // Sin pasar por "wait": nadie tiene que aceptar además.
+    expect(r['code'], 'capture');
+    // La pantalla falló después de dar la contraseña: reintentar no pregunta.
+    expect(await tryConnect(), 'capture');
+    expect(host.pending, isNull);
+    expect(settings.isLocked(key.publicKey), isFalse);
+  });
+
+  test('tres errores terminan el intento y sigue bloqueado', () async {
+    await trust();
+    await createLogin();
+    await settings.lockDevice(key.publicKey);
+    var (p, r) = await offer();
+    for (var i = 0; i < 3; i++) {
+      r = await login(p, r, 'mala-$i-xxxx');
+    }
+    expect(r['code'], 'login');
+    expect(settings.isLocked(key.publicKey), isTrue);
+    // Al quinto error seguido hay que esperar, también con la correcta.
+    (p, r) = await offer();
+    r = await login(p, r, 'mala-3-xxxx');
+    r = await login(p, r, 'mala-4-xxxx');
+    expect(r['code'], 'login_rate');
+    expect(await tryConnect(), 'login_rate');
+  });
+
+  test('varias conexiones a la vez no dan más intentos', () async {
+    await trust();
+    await createLogin();
+    await settings.lockDevice(key.publicKey);
+    final open = [for (var i = 0; i < 5; i++) await offer()];
+    final codes = [
+      for (final (p, r) in open) (await login(p, r, 'mala-xxxxxx'))['code'],
+    ];
+    expect(codes, [null, null, null, null, 'login_rate']);
+    final (p, _) = open.first;
+    p.send('login', {'eph': 'x', 'proof': 'y'});
+    expect((await p.next())['code'], 'login_rate');
+  });
+
+  test(
+    'no se salta la contraseña con otro mensaje ni sin credenciales',
+    () async {
+      await trust();
+      await createLogin();
+      await settings.setUnattended(true);
+      await settings.lockDevice(key.publicKey);
+      final (p, r) = await offer();
+      expect(r['k'], 'login');
+      p.send('offer', await p.auth.connectMessage(_sdp));
+      p.send('login', {'eph': 'x', 'proof': 'y'});
+      expect((await p.next())['wrong'], isTrue);
+      expect(settings.isLocked(key.publicKey), isTrue);
+    },
+  );
+
+  test('bloqueado y sin credenciales no entra; emparejar lo arregla', () async {
+    await trust();
+    await settings.lockDevice(key.publicKey);
+    expect(await tryConnect(), 'login_missing');
+    await trust();
+    expect(await tryConnect(), 'wait');
+  });
+
+  test('en reposo vuelve sin que nadie acepte; sin reposo, pregunta', () async {
+    await trust();
+    final s = await connected();
+    s.onControl({'t': 'leave', 'mode': 'rest'});
+    await until(() => host.connectedTo == null);
+    expect(host.resting.single.name, 'Celular');
+    final again = await connected();
+    expect(host.willAsk(again), isFalse, reason: 'también si se corta la red');
+    host.now = () => DateTime.now().add(const Duration(hours: 8, minutes: 1));
+    expect(host.willAsk(again), isTrue, reason: 'venció');
+    host.now = DateTime.now;
+    host.endRest(key.publicKey);
+    expect(host.willAsk(again), isTrue);
+    host.rest(again);
+    await settings.revoke(key.publicKey);
+    expect(host.resting, isEmpty);
+    await again.close();
+
+    await trust();
+    final third = await connected();
+    host.rest(third);
+    host.disconnectViewer();
+    expect(host.resting, isEmpty, reason: 'lo sacaron desde el computador');
+    host.rest(third);
+    await settings.setHosting(false);
+    expect(host.resting, isEmpty);
+  });
+
+  test('cortar sin credenciales creadas no bloquea a nadie', () async {
+    await trust();
+    final s = await connected();
+    s.onControl({'t': 'leave', 'mode': 'lock'});
+    await pumpEventQueue();
+    expect(settings.isLocked(key.publicKey), isFalse);
+    expect(s.leaving, isFalse);
+    await s.close();
+  });
+
+  test('salir espera a una sesión que ya se estaba cerrando', () async {
+    final gate = Completer<void>();
+    host.trackClosing(gate.future);
+    var done = false;
+    final shutdown = host.shutdown().then((_) => done = true);
+    await pumpEventQueue();
+    expect(done, isFalse);
+    gate.complete();
+    await shutdown;
+    expect(done, isTrue);
   });
 }

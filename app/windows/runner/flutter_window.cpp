@@ -194,6 +194,7 @@ void FlutterWindow::SetupDesktopChannels() {
 
 bool FlutterWindow::AddTrayIcon() {
   if (tray_added_) return true;
+  tray_wanted_ = true;
   ZeroMemory(&tray_data_, sizeof(tray_data_));
   tray_data_.cbSize = sizeof(NOTIFYICONDATAW);
   tray_data_.hWnd = GetHandle();
@@ -219,6 +220,7 @@ void FlutterWindow::UpdateTrayIcon(const std::string& tooltip,
 }
 
 void FlutterWindow::RemoveTrayIcon() {
+  tray_wanted_ = false;
   if (!tray_added_) return;
   Shell_NotifyIconW(NIM_DELETE, &tray_data_);
   tray_added_ = false;
@@ -292,6 +294,21 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (result) {
       return *result;
     }
+  }
+
+  // El Explorador se reinició, o recién partió: sus íconos anteriores ya no
+  // existen y hay que volver a ponerlos.
+  static const UINT taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+  if (message == taskbar_created && taskbar_created != 0) {
+    if (tray_wanted_) {
+      tray_added_ = false;
+      const bool added = AddTrayIcon();
+      if (tray_channel_) {
+        tray_channel_->InvokeMethod(
+            "available", std::make_unique<flutter::EncodableValue>(added));
+      }
+    }
+    return 0;
   }
 
   switch (message) {

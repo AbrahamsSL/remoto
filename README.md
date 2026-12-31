@@ -51,6 +51,24 @@ aceptar aquí**. Remoto debe estar abierto y la sesión iniciada en ese equipo.
 En Linux se necesita PipeWire o PulseAudio. Para compilar:
 `ninja-build libgtk-3-dev libsecret-1-dev libpulse-dev libpipewire-0.3-dev liblzma-dev`.
 
+### Salir desde el celular
+
+Al salir de una sesión, el celular pregunta cómo dejarla:
+
+- **Dejar en reposo:** se detiene el video. Durante 8 horas se vuelve sin
+  contraseña y sin que nadie acepte en el computador. El reposo termina al salir
+  de Remoto allá, o antes con **Terminar reposo** o **Desconectar**.
+- **Cortar la sesión:** para volver hay que escribir usuario y contraseña. El
+  computador lo exige aunque se reinstale o modifique la app del celular.
+
+El usuario y la contraseña se crean en el computador, en **Este equipo**. Son
+solo de Remoto. Si se olvidan, se cambian ahí mismo o se vuelve a emparejar con
+el QR. Tras cinco errores seguidos hay que esperar, cada vez más.
+
+La pregunta no aparece si se pulsa Inicio o se cierra la app desde Recientes: en
+ese caso el celular sigue autorizado como siempre. Con **Aceptar también ID y
+clave** activo, quien los tenga entra sin esa contraseña.
+
 ### Linux con Wayland
 
 Remoto usa el portal del escritorio (`xdg-desktop-portal`), que decide qué se

@@ -45,12 +45,22 @@ class HostSession {
   bool get stillAllowed {
     final key = viewerKey;
     return key != null
-        ? service.settings.isPaired(key)
+        ? service.settings.isPaired(key) && !service.settings.isLocked(key)
         : service.settings.allowAccessKey;
   }
 
   bool sameDevice(HostSession other) =>
       viewerKey != null && viewerKey == other.viewerKey;
+
+  /// El celular ya eligió dejarla en reposo o cortarla: no se le hace más caso.
+  bool leaving = false;
+  Timer? _leaveTimer;
+
+  /// Dio usuario y contraseña en esta conexión.
+  bool loggedIn = false;
+
+  /// Espera la respuesta a una petición de usuario y contraseña.
+  Completer<Json?>? _login;
 
   bool _answered = false;
   bool _committed = false;
@@ -86,6 +96,10 @@ class HostSession {
         case 'offer' when !_answered:
           _answered = true;
           await _onOffer(m);
+        case 'login':
+          final login = _login;
+          _login = null;
+          login?.complete(m);
         case 'ice':
           final c = m['c'];
           if (c is! Json || _candidates.length > 100) return;
@@ -121,6 +135,66 @@ class HostSession {
     AuthError.invite: 'invite',
     AuthError.unpaired: 'unpaired',
   };
+
+  static const _loginTries = 3;
+
+  /// Pide usuario y contraseña a un celular que cortó su sesión. La llave ya se
+  /// comprobó. Devuelve `false` si no los dio.
+  Future<bool> _askLogin(String key, String viewerNonce) async {
+    final settings = service.settings;
+    for (var i = 0; i < _loginTries; i++) {
+      final credentials = settings.login;
+      if (credentials == null) {
+        _fail('login_missing');
+        return false;
+      }
+      if (service.loginBlocked(key)) {
+        _fail('login_rate');
+        return false;
+      }
+      final challenge = await LoginChallenge.create(
+        host: _challenge,
+        signer: settings.signer,
+        credentials: credentials,
+        viewerKey: key,
+        viewerNonce: viewerNonce,
+      );
+      if (_closed.isCompleted) return false;
+      final answer = _login = Completer<Json?>();
+      _timeout?.cancel();
+      _timeout = Timer(const Duration(minutes: 3), close);
+      signaling.signal(sid, {
+        'k': 'login',
+        ...challenge.message,
+        if (i > 0) 'wrong': true,
+      });
+      final m = await Future.any([
+        answer.future,
+        closed.then<Json?>((_) => null),
+      ]);
+      if (m == null) return false;
+      if (service.loginBlocked(key)) {
+        _fail('login_rate');
+        return false;
+      }
+      service.countLoginTry(key);
+      if (await challenge.verify(m)) {
+        service.clearLoginTries(key);
+        // Pudieron revocarlo mientras escribía.
+        if (!settings.isPaired(key)) {
+          _fail('unpaired');
+          return false;
+        }
+        loggedIn = true;
+        await settings.unlockDevice(key);
+        // Si la conexión falla desde aquí, que pueda reintentar.
+        service.rest(this);
+        return !_closed.isCompleted;
+      }
+    }
+    _fail('login');
+    return false;
+  }
 
   Future<void> _onPair(Json m) async {
     final r = await _challenge.verifyPair(m);
@@ -169,6 +243,10 @@ class HostSession {
         return null;
       }
       viewerKey = key;
+      viewerName = _clean(m['name']);
+      if (settings.isLocked(key) && !await _askLogin(key, nonce as String)) {
+        return null;
+      }
       final name = settings.deviceName;
       return (sdp) async => {
         'name': name,
@@ -218,7 +296,7 @@ class HostSession {
 
     _timeout?.cancel();
     viewerName = _clean(m['name']);
-    if (!service.settings.unattended) signaling.signal(sid, {'k': 'wait'});
+    if (service.willAsk(this)) signaling.signal(sid, {'k': 'wait'});
     if (!await service.authorize(this)) return _fail('denied');
     if (_closed.isCompleted) return;
     if (!stillAllowed) return _fail('unpaired');
@@ -316,7 +394,7 @@ class HostSession {
       if (m.isBinary) return;
       try {
         final j = jsonDecode(m.text);
-        if (j is Json) _onControl(j);
+        if (j is Json) onControl(j);
       } catch (e) {
         debugPrint('Mensaje de control inválido: $e');
       }
@@ -342,10 +420,49 @@ class HostSession {
       for (final m in _share!.monitors) {'id': m.id, 'name': m.name},
     ],
     'monitor': _monitor,
+    // Reposo y corte van por dispositivo: con ID y clave no se sabe cuál es.
+    if (viewerKey != null) 'leave': true,
+    'login': service.settings.login != null,
   });
 
-  void _onControl(Json m) {
+  /// El celular sale: `rest` la deja en reposo y `lock` exige usuario y
+  /// contraseña para volver. Confirma recién cuando quedó guardado.
+  Future<void> _onLeave(Object? mode) async {
+    final key = viewerKey;
+    if (leaving || key == null) return;
+    leaving = true;
+    _input?.releaseAll();
+    var ok = true;
+    try {
+      if (mode == 'lock' && service.settings.login != null) {
+        service.endRest(key);
+        await service.settings.lockDevice(key);
+      } else if (mode == 'rest') {
+        service.rest(this);
+      } else {
+        ok = false;
+      }
+    } catch (e) {
+      debugPrint('No se pudo cortar la sesión: $e');
+      ok = false;
+    }
+    _send({'t': 'left', 'ok': ok});
+    if (!ok) {
+      leaving = false;
+      return;
+    }
+    // Cierra el celular al recibir la confirmación; si no llega, cierra este.
+    if (!_closed.isCompleted) {
+      _leaveTimer = Timer(const Duration(seconds: 2), close);
+    }
+  }
+
+  @visibleForTesting
+  void onControl(Json m) {
+    if (leaving) return;
     switch (m['t']) {
+      case 'leave':
+        unawaited(_onLeave(m['mode']));
       case 'monitor':
         unawaited(_switchMonitor(m['id']));
       case 'quality':
@@ -386,10 +503,20 @@ class HostSession {
     await _sendInfo();
   }
 
-  Future<void> close() async {
-    if (_closed.isCompleted) return;
+  Future<void>? _closing;
+
+  /// Termina cuando todo quedó cerrado, también si otro ya la estaba cerrando.
+  Future<void> close() {
+    if (_closed.isCompleted) return _closing ?? Future.value();
+    final done = _closing = _close();
+    service.trackClosing(done);
+    return done;
+  }
+
+  Future<void> _close() async {
     _closed.complete();
     connected = false;
+    _leaveTimer?.cancel();
     _timeout?.cancel();
     _dropTimer?.cancel();
     _input?.releaseAll();

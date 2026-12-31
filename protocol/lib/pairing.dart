@@ -17,6 +17,8 @@ import 'package:cryptography/dart.dart';
 
 import 'remoto_protocol.dart';
 
+part 'login.dart';
+
 final _ed25519 = DartEd25519(sha512: const DartSha512());
 final _random = Random.secure();
 
@@ -94,7 +96,7 @@ Future<bool> verifySignature(
   }
 }
 
-enum Purpose { pair, connect }
+enum Purpose { pair, connect, login }
 
 /// Texto que se firma. Fija propósito, rol, ambos extremos y ambos nonces, así
 /// que una firma no sirve en otra sesión, en el otro sentido ni para otra cosa.

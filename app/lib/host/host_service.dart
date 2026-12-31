@@ -88,6 +88,7 @@ class HostService extends ChangeNotifier {
     _signaling?.close();
     _endAll();
     if (wanted == null) {
+      _resting.clear();
       _setStatus(HostStatus.off);
     } else if (wanted.isEmpty) {
       _setStatus(HostStatus.noServer);
@@ -99,8 +100,77 @@ class HostService extends ChangeNotifier {
   /// Corta en el acto a quien se revocó o entró con un acceso ya desactivado.
   void _dropUnauthorized() {
     for (final s in _sessions.values.toList()) {
-      if (s.verified && !s.stillAllowed) unawaited(s.close());
+      // La que se está yendo cierra sola, después de confirmarle al celular.
+      if (s.verified && !s.leaving && !s.stillAllowed) unawaited(s.close());
     }
+    _resting.removeWhere((key, _) => !settings.isPaired(key));
+  }
+
+  /// Cuánto dura una sesión en reposo.
+  static const restFor = Duration(hours: 8);
+
+  final _resting = <String, ({String name, DateTime until})>{};
+
+  /// Reemplaza al reloj en las pruebas.
+  @visibleForTesting
+  DateTime Function() now = DateTime.now;
+
+  /// Sesiones en reposo: su celular vuelve sin que nadie acepte aquí, las veces
+  /// que haga falta: la red puede cortarse justo al volver. Solo viven en
+  /// memoria; al salir de Remoto se olvidan.
+  List<({String key, String name, DateTime until})> get resting {
+    final now = this.now();
+    return [
+      for (final MapEntry(:key, :value) in _resting.entries)
+        if (value.until.isAfter(now))
+          (key: key, name: value.name, until: value.until),
+    ];
+  }
+
+  void rest(HostSession session) {
+    _resting[session.viewerKey!] = (
+      name: session.viewerName,
+      until: now().add(restFor),
+    );
+    notifyListeners();
+  }
+
+  void endRest(String key) {
+    if (_resting.remove(key) != null) notifyListeners();
+  }
+
+  bool _isResting(HostSession s) => resting.any((r) => r.key == s.viewerKey);
+
+  /// Si alguien tendrá que aceptar aquí a [session].
+  bool willAsk(HostSession session) =>
+      !settings.unattended && !session.loggedIn && !_isResting(session);
+
+  final _loginFailures = <String, ({int count, DateTime until})>{};
+
+  /// Demasiadas contraseñas equivocadas seguidas desde ese dispositivo.
+  bool loginBlocked(String key) =>
+      _loginFailures[key]?.until.isAfter(now()) ?? false;
+
+  /// Se anota como error antes de comprobar la respuesta, y se borra si estaba
+  /// bien: así no sirve abrir varias conexiones para probar más a la vez.
+  void countLoginTry(String key) {
+    final count = (_loginFailures[key]?.count ?? 0) + 1;
+    // Desde el quinto error: 1, 2, 4… minutos, hasta una hora.
+    final wait = count < 5 ? 0 : min(60, 1 << min(count - 5, 6));
+    _loginFailures[key] = (
+      count: count,
+      until: now().add(Duration(minutes: wait)),
+    );
+  }
+
+  void clearLoginTries(String key) => _loginFailures.remove(key);
+
+  final _closing = <Future<void>>{};
+
+  /// Para que [shutdown] espere también las sesiones que ya se cerraban.
+  void trackClosing(Future<void> done) {
+    _closing.add(done);
+    done.whenComplete(() => _closing.remove(done)).ignore();
   }
 
   /// Muestra un QR nuevo; el anterior deja de servir.
@@ -190,7 +260,7 @@ class HostService extends ChangeNotifier {
       if (active.connected && !session.sameDevice(active)) return false;
       await active.close();
     }
-    return settings.unattended || await ask(session);
+    return !willAsk(session) || await ask(session);
   }
 
   /// Pregunta en pantalla. Emparejar siempre pasa por aquí.
@@ -231,7 +301,13 @@ class HostService extends ChangeNotifier {
     _onSettings();
   }
 
-  void disconnectViewer() => unawaited(_active?.close());
+  /// Lo saca quien está en este equipo: tampoco debe volver sin que acepten.
+  void disconnectViewer() {
+    final active = _active;
+    if (active == null) return;
+    endRest(active.viewerKey ?? '');
+    unawaited(active.close());
+  }
 
   void _endAll() {
     for (final s in _sessions.values.toList()) {
@@ -253,8 +329,9 @@ class HostService extends ChangeNotifier {
     pending?.answer(false);
     _signaling?.close();
     _signaling = null;
-    final sessions = _sessions.values.toList();
-    await Future.wait([for (final s in sessions) s.close()]);
+    _endAll();
+    // Un fallo al cerrar una no debe impedir esperar el resto.
+    await Future.wait([for (final c in _closing) c.catchError((_) {})]);
     await _injector?.close();
   }
 

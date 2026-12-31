@@ -10,9 +10,9 @@ import 'package:remoto/core/tray_linux.dart';
 
 /// Bandeja simulada: anota quién se registra.
 class FakeWatcher extends DBusObject {
-  FakeWatcher({this.hasHost = true})
+  FakeWatcher({required this.hasHost})
     : super(DBusObjectPath('/StatusNotifierWatcher'));
-  final bool hasHost;
+  bool hasHost;
   String? item;
 
   @override
@@ -58,6 +58,7 @@ void main() {
       onOpen: () => log.add('abrir'),
       onDisconnect: () => log.add('desconectar'),
       onQuit: () => log.add('salir'),
+      onAvailable: (v) => log.add('bandeja:$v'),
     );
     addTearDown(() async {
       await t.dispose();
@@ -112,5 +113,42 @@ void main() {
       ]);
     }
     expect(log, ['abrir', 'desconectar', 'salir']);
+  });
+
+  Future<void> until(bool Function() ready) async {
+    for (var i = 0; !ready(); i++) {
+      if (i > 150) fail('no ocurrió a tiempo');
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+  }
+
+  test('se registra si la bandeja aparece después que la app', () async {
+    final log = <String>[];
+    expect((await tray(log)).$2, isFalse);
+    final w = await watcher(hasHost: false);
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(w.item, isNull);
+    // Al iniciar sesión, quien muestra los íconos llega al último.
+    w.hasHost = true;
+    await w.emitSignal(
+      'org.kde.StatusNotifierWatcher',
+      'StatusNotifierHostRegistered',
+    );
+    await until(() => w.item != null && log.isNotEmpty);
+    expect(log, ['bandeja:true']);
+  });
+
+  test('se vuelve a registrar si la bandeja se reinicia', () async {
+    final log = <String>[];
+    final w = await watcher();
+    expect((await tray(log)).$2, isTrue);
+    expect(w.item, isNotNull);
+    w.item = null;
+    await desktop.releaseName('org.kde.StatusNotifierWatcher');
+    await until(() => log.isNotEmpty);
+    expect(log, ['bandeja:false']);
+    await desktop.requestName('org.kde.StatusNotifierWatcher');
+    await until(() => w.item != null && log.length > 1);
+    expect(log, ['bandeja:false', 'bandeja:true']);
   });
 }

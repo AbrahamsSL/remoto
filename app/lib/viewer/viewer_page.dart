@@ -11,6 +11,8 @@ import '../core/settings.dart';
 import '../core/video_quality.dart';
 import 'keep_awake.dart';
 import 'key_translator.dart';
+import 'leave_dialog.dart';
+import 'login_form.dart';
 import 'reconnect.dart';
 import 'text_diff.dart';
 import 'touch_controller.dart';
@@ -69,6 +71,7 @@ class _ViewerPageState extends State<ViewerPage>
   bool _barVisible = true, _keysVisible = false, _usingTouch = false;
   bool _saved = false;
 
+  bool _leaving = false;
   bool _awake = false, _reconnecting = false, _retryOnResume = false;
   Timer? _retryTimer;
 
@@ -129,7 +132,7 @@ class _ViewerPageState extends State<ViewerPage>
 
   /// Tras un corte, vuelve a intentar solo; una primera conexión que falla, no.
   void _onEnded() {
-    if (_reconnecting) return;
+    if (_reconnecting || _leaving) return;
     final dropped = _session.wasConnected || widget.attempt > 0;
     final delay = dropped && _session.retryable
         ? reconnectDelay(_nextAttempt - 1)
@@ -376,6 +379,57 @@ class _ViewerPageState extends State<ViewerPage>
     }
   }
 
+  // ---- Salir ----
+
+  bool get _asksOnLeave =>
+      _isMobile &&
+      _session.phase == ViewerPhase.connected &&
+      (_session.info?.canLeave ?? false);
+
+  /// En el celular pregunta cómo dejar la sesión; si no hay qué preguntar,
+  /// solo vuelve.
+  Future<void> _leave() async {
+    if (_leaving) return;
+    final navigator = Navigator.of(context);
+    if (!_asksOnLeave) return navigator.pop();
+    final messenger = ScaffoldMessenger.of(context);
+    final hasLogin = _session.info!.hasLogin;
+    _typingFocus.unfocus();
+    // Desde ya: si la red se corta con la pregunta abierta, reconectar
+    // cambiaría la página y se perdería la respuesta.
+    _leaving = true;
+    final mode = await showLeaveDialog(context, hasLogin: hasLogin);
+    if (!mounted) return;
+    if (mode == null) return _stay();
+    // Sin usuario y contraseña allá, cortar es solo desconectarse.
+    if (mode == LeaveMode.lock && !hasLogin) return navigator.pop();
+    final done = await _session.leave(mode);
+    if (!mounted) return;
+    if (!done && mode == LeaveMode.lock) {
+      final leaveAnyway = await showLockFailedDialog(context);
+      if (!mounted) return;
+      if (!leaveAnyway) return _stay();
+    }
+    navigator.pop();
+    messenger
+      ..clearSnackBars()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(switch (mode) {
+            _ when !done => 'Te desconectaste sin confirmación del otro equipo',
+            LeaveMode.rest => 'Sesión en reposo',
+            LeaveMode.lock =>
+              'Sesión cortada. Para volver, usa tu usuario y contraseña',
+          }),
+        ),
+      );
+  }
+
+  void _stay() {
+    setState(() => _leaving = false);
+    if (_session.phase == ViewerPhase.ended) _onEnded();
+  }
+
   // ---- Interfaz ----
 
   @override
@@ -387,7 +441,13 @@ class _ViewerPageState extends State<ViewerPage>
         brightness: Brightness.dark,
       ),
     ),
-    child: Builder(builder: _page),
+    child: PopScope(
+      canPop: !_asksOnLeave && !_leaving,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped) unawaited(_leave());
+      },
+      child: Builder(builder: _page),
+    ),
   );
 
   late ColorScheme _colors;
@@ -398,7 +458,7 @@ class _ViewerPageState extends State<ViewerPage>
     final bar = _Bar(
       title: _session.info?.name ?? 'Remoto',
       onHide: () => setState(() => _barVisible = false),
-      onClose: () => Navigator.pop(context),
+      onClose: _leave,
       actions: connected ? _actions() : const [],
     );
     final showBar = _barVisible || !connected;
@@ -542,6 +602,13 @@ class _ViewerPageState extends State<ViewerPage>
   );
 
   Widget _progress(BuildContext context) {
+    if (_session.phase == ViewerPhase.login) {
+      return LoginForm(
+        wrong: _session.loginWrong,
+        onSubmit: _session.submitLogin,
+        onCancel: () => Navigator.pop(context),
+      );
+    }
     final failed = _session.phase == ViewerPhase.ended && !_reconnecting;
     final text = switch (_session.phase) {
       ViewerPhase.ended when _reconnecting =>

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remoto/core/secrets/secret_store.dart';
 import 'package:remoto/core/settings.dart';
+import 'package:remoto_protocol/pairing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class FakeStore implements SecretStore {
@@ -264,5 +265,45 @@ void main() {
       store.gate!.complete();
       await Future.wait([failing, waitingAfterError]);
     });
+  });
+
+  test(
+    'el bloqueo y las credenciales persisten; quitarlas desbloquea',
+    () async {
+      final s = await load();
+      final d = PairedDevice(publicKey: 'k', name: 'X', since: DateTime(2027));
+      await s.addPaired(d);
+      await s.setLogin(
+        LoginCredentials.create((
+          user: 'Ana',
+          password: 'correcta-1',
+          deviceId: s.deviceId,
+        )),
+      );
+      await s.lockDevice('k');
+      var again = await load();
+      expect(again.login!.user, 'Ana');
+      expect(again.isLocked('k'), isTrue);
+      expect(await plain(), isEmpty);
+
+      // Volver a emparejar exige estar frente al equipo.
+      await again.addPaired(d);
+      expect((await load()).isLocked('k'), isFalse);
+
+      await again.lockDevice('k');
+      await again.setLogin(null);
+      again = await load();
+      expect(again.login, isNull);
+      expect(again.isLocked('k'), isFalse);
+    },
+  );
+
+  test('credenciales dañadas no impiden abrir ni desbloquean', () async {
+    final s = await load();
+    await s.lockDevice('k');
+    store.data['login'] = '{"user":"a"}';
+    final again = await load();
+    expect(again.login, isNull);
+    expect(again.isLocked('k'), isTrue);
   });
 }

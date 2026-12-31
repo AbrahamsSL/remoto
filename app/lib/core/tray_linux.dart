@@ -17,6 +17,8 @@ class LinuxTrayDriver implements TrayDriver {
   _RemotoStatusNotifierItem? _item;
   _RemotoDBusMenu? _menu;
   bool _registered = false;
+  bool _disposed = false;
+  final _subscriptions = <StreamSubscription<Object?>>[];
 
   static const _watcherName = 'org.kde.StatusNotifierWatcher';
   static const _watcherPath = '/StatusNotifierWatcher';
@@ -28,64 +30,107 @@ class LinuxTrayDriver implements TrayDriver {
     required VoidCallback onOpen,
     required VoidCallback onDisconnect,
     required VoidCallback onQuit,
+    required ValueChanged<bool> onAvailable,
   }) async {
     final bus = _customBus ?? DBusClient.session();
     _bus = bus;
     _ownsBus = _customBus == null;
+    try {
+      _menu = _RemotoDBusMenu(
+        onOpen: onOpen,
+        onDisconnect: onDisconnect,
+        onQuit: onQuit,
+      );
+      _item = _RemotoStatusNotifierItem(onActivate: onOpen);
+      await bus.registerObject(_menu!);
+      await bus.registerObject(_item!);
+    } catch (_) {
+      await dispose();
+      return false;
+    }
 
+    // La bandeja puede aparecer después que la app, o reiniciarse y olvidar
+    // los íconos. Se escucha antes de mirar, para no perder el cambio.
+    var initialized = false;
+    Future<void> check() async {
+      final before = _registered;
+      final now = await _inTurn(_register);
+      if (initialized && !_disposed && (now || before)) onAvailable(now);
+    }
+
+    _subscriptions
+      ..add(
+        bus.nameOwnerChanged.where((e) => e.name == _watcherName).listen((e) {
+          _generation++;
+          unawaited(check());
+        }, onError: (Object _) {}),
+      )
+      ..add(
+        DBusSignalStream(
+          bus,
+          interface: _watcherIface,
+          name: 'StatusNotifierHostRegistered',
+        ).listen((_) {
+          if (!_registered) unawaited(check());
+        }, onError: (Object _) {}),
+      );
+    final ok = await _inTurn(_register);
+    initialized = true;
+    return ok;
+  }
+
+  /// Aumenta cada vez que la bandeja cambia de dueño.
+  int _generation = 0;
+  int? _registeredWith;
+  Future<bool> _turn = Future.value(false);
+
+  Future<bool> _inTurn(Future<bool> Function() action) =>
+      _turn = _turn.then((_) => action(), onError: (Object _) => action());
+
+  /// Se anuncia ante la bandeja, si hay una con quien la muestre.
+  Future<bool> _register() async {
+    final bus = _bus;
+    if (bus == null || _disposed) return _registered = false;
+    final generation = _generation;
+    if (_registered && _registeredWith == generation) return true;
     final watcher = DBusRemoteObject(
       bus,
       name: _watcherName,
       path: DBusObjectPath(_watcherPath),
     );
-
-    // Comprobar que exista un host de bandeja activo en el escritorio.
     try {
-      final hostRegistered = await watcher.getProperty(
+      final hasHost = await watcher.getProperty(
         _watcherIface,
         'IsStatusNotifierHostRegistered',
       );
-      if (hostRegistered is! DBusBoolean || !hostRegistered.value) {
-        await dispose();
-        return false;
+      if (hasHost is! DBusBoolean || !hasHost.value) {
+        return _registered = false;
       }
-    } catch (_) {
-      await dispose();
-      return false;
-    }
-
-    _menu = _RemotoDBusMenu(
-      onOpen: onOpen,
-      onDisconnect: onDisconnect,
-      onQuit: onQuit,
-    );
-    _item = _RemotoStatusNotifierItem(onActivate: onOpen);
-
-    await bus.registerObject(_menu!);
-    await bus.registerObject(_item!);
-
-    try {
       await watcher.callMethod(_watcherIface, 'RegisterStatusNotifierItem', [
         const DBusString(_itemPath),
       ]);
-      _registered = true;
-      return true;
+      _registeredWith = generation;
+      return _registered = true;
     } catch (_) {
-      await dispose();
-      return false;
+      return _registered = false;
     }
   }
 
   @override
   Future<void> update(TrayState state) async {
-    if (!_registered) return;
+    // También sin bandeja: así el ícono aparece con el estado al día.
     _item?.updateState(state);
     _menu?.updateHasViewer(state.hasViewer);
   }
 
   @override
   Future<void> dispose() async {
+    _disposed = true;
     _registered = false;
+    for (final s in _subscriptions) {
+      await s.cancel();
+    }
+    _subscriptions.clear();
     final bus = _bus;
     _bus = null;
     if (bus != null) {

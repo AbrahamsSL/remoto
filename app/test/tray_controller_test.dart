@@ -56,6 +56,7 @@ class _FakeTray implements TrayDriver {
 
   final bool available;
   final List<String>? log;
+  ValueChanged<bool>? onAvailable;
   VoidCallback? onOpen;
   VoidCallback? onDisconnect;
   VoidCallback? onQuit;
@@ -67,7 +68,9 @@ class _FakeTray implements TrayDriver {
     required VoidCallback onOpen,
     required VoidCallback onDisconnect,
     required VoidCallback onQuit,
+    required ValueChanged<bool> onAvailable,
   }) async {
+    this.onAvailable = onAvailable;
     this.onOpen = onOpen;
     this.onDisconnect = onDisconnect;
     this.onQuit = onQuit;
@@ -355,6 +358,38 @@ void main() {
     expect(tray.disposeCalls, 1);
     expect(window.exitCalls, 1);
 
+    host.dispose();
+  });
+
+  test('si la bandeja aparece después, cerrar pasa a ocultar', () async {
+    final (settings, host) = await createDeps(hosting: true);
+    final window = _FakeWindow();
+    final tray = _FakeTray(available: false);
+    final controller = TrayController(
+      settings: settings,
+      host: host,
+      window: window,
+      tray: tray,
+    );
+    await controller.start();
+    expect(window.hideOnClose, isFalse);
+    expect(tray.updates, isEmpty);
+
+    tray.onAvailable!(true);
+    await pumpEventQueue();
+    expect(window.hideOnClose, isTrue);
+    expect(tray.updates, hasLength(1));
+
+    // Reiniciada: el ícono nuevo recibe el estado otra vez.
+    tray.onAvailable!(true);
+    await pumpEventQueue();
+    expect(tray.updates, hasLength(2));
+
+    tray.onAvailable!(false);
+    await pumpEventQueue();
+    expect(window.hideOnClose, isFalse);
+
+    await controller.dispose();
     host.dispose();
   });
 }

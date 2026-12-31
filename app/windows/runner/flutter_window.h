@@ -48,6 +48,8 @@ class FlutterWindow : public Win32Window {
 
   bool hide_on_close_ = false;
   bool tray_added_ = false;
+  // Dart pidió el ícono, aunque ahora no haya dónde ponerlo.
+  bool tray_wanted_ = false;
   bool tray_has_viewer_ = false;
   NOTIFYICONDATAW tray_data_{};
 };

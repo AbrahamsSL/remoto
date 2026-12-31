@@ -86,6 +86,9 @@ class Settings extends ChangeNotifier {
   List<SavedDevice> devices = [];
   List<PairedDevice> paired = [];
 
+  /// Usuario y contraseña que se piden tras cortar la sesión, si se crearon.
+  LoginCredentials? login;
+
   /// `false` si no hay almacén seguro y los secretos quedaron en el archivo de
   /// preferencias.
   bool secureStorageWorks = true;
@@ -141,6 +144,17 @@ class Settings extends ChangeNotifier {
       for (final d in await s._list('paired', PairedDevice.fromJson))
         if (!revoked.contains(d.publicKey)) d,
     ];
+    try {
+      final saved = await s._read('login');
+      // Vacío: se borró.
+      if (saved != null && saved.isNotEmpty) {
+        s.login = LoginCredentials.fromJson(jsonDecode(saved) as Json);
+      }
+    } on FormatException catch (e) {
+      // Los bloqueados siguen bloqueados: se arregla creando otras o
+      // emparejando de nuevo.
+      debugPrint('Usuario y contraseña ilegibles: $e');
+    }
     return s;
   }
 
@@ -298,6 +312,35 @@ class Settings extends ChangeNotifier {
   bool isPaired(String publicKey) =>
       paired.any((d) => d.publicKey == publicKey);
 
+  /// Dispositivos emparejados que cortaron su sesión: además de su llave deben
+  /// dar usuario y contraseña. Van en las preferencias, que siempre se pueden
+  /// escribir.
+  List<String> get _locked => _prefs.getStringList('locked') ?? const [];
+
+  bool isLocked(String publicKey) => _locked.contains(publicKey);
+
+  Future<void> lockDevice(String publicKey) =>
+      _setLocked({..._locked, publicKey});
+
+  Future<void> unlockDevice(String publicKey) =>
+      _setLocked({..._locked}..remove(publicKey));
+
+  Future<void> _setLocked(Set<String> keys) => _track(() async {
+    if (!await _prefs.setStringList('locked', keys.toList())) {
+      throw StateError('No se pudo guardar el bloqueo');
+    }
+    notifyListeners();
+  }());
+
+  /// `null` los borra, y con eso nadie queda esperando una contraseña que ya
+  /// no existe.
+  Future<void> setLogin(LoginCredentials? value) => _track(() async {
+    await _write('login', value == null ? '' : jsonEncode(value.toJson()));
+    login = value;
+    if (value == null) await _setLocked({});
+    notifyListeners();
+  }());
+
   /// Revocados que quizá sigan en el almacén seguro. Van en las preferencias,
   /// que siempre se pueden escribir, para que una revocación nunca se pierda.
   List<String> get _revoked => _prefs.getStringList('revoked') ?? const [];
@@ -307,6 +350,8 @@ class Settings extends ChangeNotifier {
       paired = [d, ...paired.where((e) => e.publicKey != d.publicKey)];
       try {
         await _savePaired();
+        // Emparejar exige estar frente a este equipo: vale como desbloqueo.
+        if (isLocked(d.publicKey)) await unlockDevice(d.publicKey);
       } catch (_) {
         // Sin guardar no hay alta: no dejarlo autorizado solo en memoria. Se
         // quita solo este, porque otro pudo revocarse mientras se guardaba.

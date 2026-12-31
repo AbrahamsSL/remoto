@@ -40,10 +40,13 @@ abstract interface class WindowDriver {
 /// Control del ícono junto al reloj.
 abstract interface class TrayDriver {
   /// Inicializa el ícono y devuelve `true` si el escritorio admite bandeja.
+  /// Después avisa por [onAvailable] si aparece, desaparece o se reinicia: al
+  /// iniciar sesión, la app puede abrirse antes que la bandeja.
   Future<bool> init({
     required VoidCallback onOpen,
     required VoidCallback onDisconnect,
     required VoidCallback onQuit,
+    required ValueChanged<bool> onAvailable,
   });
 
   Future<void> update(TrayState state);
@@ -69,6 +72,7 @@ class TrayController {
   bool get trayAvailable => _trayAvailable;
 
   bool _started = false;
+  bool _ready = false;
   bool _disposed = false;
   bool _quitting = false;
   bool _hadPending = false;
@@ -110,6 +114,7 @@ class TrayController {
         onOpen: handleOpen,
         onDisconnect: handleDisconnect,
         onQuit: () => unawaited(quit()),
+        onAvailable: _onTrayAvailable,
       );
     } catch (e) {
       debugPrint('Bandeja del sistema no disponible: $e');
@@ -119,7 +124,15 @@ class TrayController {
     _hadPending = host.pending != null;
     settings.addListener(_sync);
     host.addListener(_sync);
+    _ready = true;
     await _syncNow();
+  }
+
+  void _onTrayAvailable(bool available) {
+    _trayAvailable = available;
+    // Un ícono recién creado no conoce el estado anterior.
+    _lastTrayState = null;
+    if (_ready) _sync();
   }
 
   void _sync() {
@@ -223,9 +236,12 @@ class MethodChannelTrayDriver implements TrayDriver {
     required VoidCallback onOpen,
     required VoidCallback onDisconnect,
     required VoidCallback onQuit,
+    required ValueChanged<bool> onAvailable,
   }) async {
     _channel.setMethodCallHandler((call) async {
       switch (call.method) {
+        case 'available':
+          onAvailable(call.arguments == true);
         case 'open':
           onOpen();
         case 'disconnect':
