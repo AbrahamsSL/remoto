@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:remoto/core/settings.dart';
 import 'package:remoto/core/signaling.dart';
 import 'package:remoto/host/capture.dart';
+import 'package:remoto/host/host_awake.dart';
 import 'package:remoto/host/host_service.dart';
 import 'package:remoto/host/host_session.dart';
 import 'package:remoto_protocol/pairing.dart';
@@ -73,10 +74,27 @@ class Phone {
   void send(String kind, Json m) => ws.signal(sid, {'k': kind, ...m});
 }
 
+class FakeAwake implements HostAwake {
+  int acquires = 0, releases = 0;
+  bool active = false;
+  @override
+  void acquire() {
+    acquires++;
+    active = true;
+  }
+
+  @override
+  void release() {
+    releases++;
+    active = false;
+  }
+}
+
 void main() {
   late RemotoServer server;
   late Settings settings;
   late HostService host;
+  late FakeAwake awake;
   late Ed25519Signer key;
   late String url;
 
@@ -93,12 +111,19 @@ void main() {
         listenAddress: '127.0.0.1',
         port: 0,
         joinsPerMinute: 100,
+        maxSessionsPerIpPerHost: 5,
       ),
     );
     url = 'ws://127.0.0.1:${server.port}/ws';
     SharedPreferences.setMockInitialValues({'server': url, 'hosting': true});
     settings = await Settings.load(store: FakeStore());
-    host = HostService(settings, audioReady: () => true, injector: NoScreen());
+    awake = FakeAwake();
+    host = HostService(
+      settings,
+      audioReady: () => true,
+      injector: NoScreen(),
+      awake: awake,
+    );
     key = await Ed25519Signer.fromSeed(Ed25519Signer.newSeed());
     await until(() => host.status == HostStatus.online);
   });
@@ -413,5 +438,65 @@ void main() {
     gate.complete();
     await shutdown;
     expect(done, isTrue);
+  });
+
+  test(
+    'corte involuntario da 2 min de gracia; Desconectar exige aceptación',
+    () async {
+      await trust();
+      final s1 = await connected();
+      expect(awake.active, isTrue);
+      // Corte involuntario (sin manual=true): otorga gracia de 2 minutos.
+      await s1.close(reason: 'drop');
+      expect(awake.active, isFalse);
+      expect(host.disconnectLog.last.reason, 'drop');
+
+      final probe = HostSession(service: host, signaling: s1.signaling, sid: 'p')
+        ..viewerKey = key.publicKey;
+      expect(host.willAsk(probe), isFalse, reason: 'dentro de la gracia');
+
+      // Pasados 2 minutos la gracia expira.
+      host.now = () => DateTime.now().add(const Duration(minutes: 2, seconds: 1));
+      expect(host.willAsk(probe), isTrue, reason: 'gracia vencida');
+      host.now = DateTime.now;
+
+      // Desconectar manualmente desde el PC nunca da gracia.
+      await connected();
+      host.disconnectViewer();
+      await until(() => host.connectedTo == null);
+      expect(host.disconnectLog.last.reason, 'manual');
+      expect(host.willAsk(probe), isTrue, reason: 'Desconectar exige aceptar');
+    },
+  );
+
+  test('intentos fallidos de contraseña persisten al reiniciar HostService', () async {
+    await trust();
+    for (var i = 0; i < 5; i++) {
+      host.countLoginTry(key.publicKey);
+    }
+    expect(host.loginBlocked(key.publicKey), isTrue);
+    await pumpEventQueue();
+
+    final host2 = HostService(
+      settings,
+      audioReady: () => true,
+      injector: NoScreen(),
+      awake: FakeAwake(),
+    );
+    addTearDown(host2.dispose);
+    expect(
+      host2.loginBlocked(key.publicKey),
+      isTrue,
+      reason: 'el bloqueo debe sobrevivir reinicios',
+    );
+  });
+
+  test('isInsecureServerUrl detecta ws:// fuera de Tailscale y localhost', () {
+    expect(isInsecureServerUrl('ws://192.168.1.10:8080/ws'), isTrue);
+    expect(isInsecureServerUrl('ws://ejemplo.cl:8080/ws'), isTrue);
+    expect(isInsecureServerUrl('ws://100.80.12.34:8080/ws'), isFalse);
+    expect(isInsecureServerUrl('ws://localhost:8080/ws'), isFalse);
+    expect(isInsecureServerUrl('ws://127.0.0.1:8080/ws'), isFalse);
+    expect(isInsecureServerUrl('wss://remoto.ejemplo.cl/ws'), isFalse);
   });
 }

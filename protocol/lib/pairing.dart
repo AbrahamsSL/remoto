@@ -40,6 +40,11 @@ Uint8List? _decode(Object? s, int length) {
 
 bool isPublicKey(Object? s) => _decode(s, 32) != null;
 
+/// Texto firmado por un host al registrarse en el servidor de encuentro para
+/// probar su identidad sin enviar `deviceSecret` por la red.
+String hostRegisterTranscript(String deviceId, String serverNonce) =>
+    'remoto-host-v1\n$deviceId\n$serverNonce';
+
 /// Quien firma por este dispositivo. Es una interfaz para poder reemplazarla
 /// por una que pida huella o PIN antes de cada firma.
 abstract interface class DeviceSigner {

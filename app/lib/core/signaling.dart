@@ -10,10 +10,18 @@ typedef Json = Map<String, dynamic>;
 /// Una conexión al servidor de encuentro. No se reconecta sola: eso lo decide
 /// quien la usa.
 class Signaling {
-  Signaling._(this._channel, this.iceServers, this.messages);
+  Signaling._(
+    this._channel,
+    this.iceServers,
+    this.messages, {
+    this.serverNonce,
+  });
 
   final WebSocketChannel _channel;
-  final List<Json> iceServers;
+  List<Json> iceServers;
+
+  /// Desafío enviado por el servidor al abrir el enlace, si lo soporta.
+  final String? serverNonce;
 
   /// Termina cuando la conexión se cierra.
   final Stream<Json> messages;
@@ -29,14 +37,18 @@ class Signaling {
   }) async {
     final channel = openWebSocket(Uri.parse(url), pingInterval: pingInterval);
     final messages = StreamController<Json>();
-    final ice = Completer<List<Json>>();
+    final ice = Completer<(List<Json>, String?)>();
+    Signaling? instance;
     channel.stream.listen(
       (data) {
         final m = data is String ? jsonDecode(data) : null;
         if (m is! Json) return;
         if (m['t'] == 'ice') {
+          final servers = (m['servers'] as List).cast<Json>();
           if (!ice.isCompleted) {
-            ice.complete((m['servers'] as List).cast<Json>());
+            ice.complete((servers, m['nonce'] as String?));
+          } else {
+            instance?.iceServers = servers;
           }
         } else {
           messages.add(m);
@@ -46,6 +58,7 @@ class Signaling {
         if (!ice.isCompleted) ice.completeError(e);
       },
       onDone: () {
+        instance?._closed = true;
         if (!ice.isCompleted) ice.completeError(StateError('cerrado'));
         messages.close();
       },
@@ -53,8 +66,13 @@ class Signaling {
     // Los fallos de conexión llegan por ambas vías; basta con una.
     channel.ready.ignore();
     try {
-      final servers = await ice.future.timeout(timeout);
-      return Signaling._(channel, servers, messages.stream);
+      final (servers, nonce) = await ice.future.timeout(timeout);
+      return instance = Signaling._(
+        channel,
+        servers,
+        messages.stream,
+        serverNonce: nonce,
+      );
     } catch (_) {
       channel.sink.close().ignore();
       rethrow;
@@ -108,4 +126,20 @@ String? normalizeServerUrl(String input) {
     port: uri.hasPort ? uri.port : null,
     path: path,
   ).toString();
+}
+
+/// `true` si [url] usa WebSocket sin cifrar (`ws://`) fuera de `localhost` y
+/// del rango Tailscale (`100.64.0.0/10`), donde el tráfico iría en claro.
+bool isInsecureServerUrl(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null || uri.scheme != 'ws') return false;
+  final h = uri.host.toLowerCase();
+  if (h == 'localhost' || h == '127.0.0.1' || h == '::1') return false;
+  final parts = h.split('.');
+  if (parts.length == 4) {
+    final a = int.tryParse(parts[0]);
+    final b = int.tryParse(parts[1]);
+    if (a == 100 && b != null && b >= 64 && b <= 127) return false;
+  }
+  return true;
 }

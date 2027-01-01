@@ -332,6 +332,43 @@ class Settings extends ChangeNotifier {
     notifyListeners();
   }());
 
+  /// Intentos fallidos de contraseña persistidos para sobrevivir reinicios.
+  Map<String, ({int count, DateTime until})> readLoginFailures() {
+    final raw = _prefs.getString('login_failures');
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final map = jsonDecode(raw) as Map;
+      return {
+        for (final MapEntry(:key, :value) in map.entries)
+          if (key is String && value is Map)
+            key: (
+              count: (value['c'] as num?)?.toInt() ?? 0,
+              until: DateTime.fromMillisecondsSinceEpoch(
+                (value['u'] as num?)?.toInt() ?? 0,
+              ),
+            ),
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> writeLoginFailures(
+    Map<String, ({int count, DateTime until})> failures,
+  ) => _track(() async {
+    if (failures.isEmpty) {
+      await _prefs.remove('login_failures');
+      return;
+    }
+    await _prefs.setString(
+      'login_failures',
+      jsonEncode({
+        for (final MapEntry(:key, :value) in failures.entries)
+          key: {'c': value.count, 'u': value.until.millisecondsSinceEpoch},
+      }),
+    );
+  }());
+
   /// `null` los borra, y con eso nadie queda esperando una contraseña que ya
   /// no existe.
   Future<void> setLogin(LoginCredentials? value) => _track(() async {

@@ -8,6 +8,7 @@ import 'package:remoto_protocol/remoto_protocol.dart';
 import '../core/audio_check.dart';
 import '../core/settings.dart';
 import '../core/signaling.dart';
+import 'host_awake.dart';
 import 'host_session.dart';
 import 'input/injector.dart';
 
@@ -28,16 +29,23 @@ class PendingRequest {
 /// Mantiene este equipo disponible y atiende una conexión a la vez.
 class HostService extends ChangeNotifier {
   /// [injector] reemplaza al del sistema, para no depender del escritorio.
-  HostService(this.settings, {bool Function()? audioReady, Injector? injector})
-    : audioReady = audioReady ?? (() => audioAvailable),
-      _injector = injector,
-      _injectorReady = injector != null {
+  HostService(
+    this.settings, {
+    bool Function()? audioReady,
+    Injector? injector,
+    HostAwake? awake,
+  }) : audioReady = audioReady ?? (() => audioAvailable),
+       _injector = injector,
+       _injectorReady = injector != null,
+       _awake = awake ?? createHostAwake() {
+    _loginFailures.addAll(settings.readLoginFailures());
     settings.addListener(_onSettings);
     _onSettings();
   }
 
   final Settings settings;
   final bool Function() audioReady;
+  final HostAwake _awake;
 
   /// iOS no permite que una app controle ni capture el resto del sistema sin
   /// una extensión aparte; en la web pasa lo mismo.
@@ -89,6 +97,7 @@ class HostService extends ChangeNotifier {
     _endAll();
     if (wanted == null) {
       _resting.clear();
+      _grace.clear();
       _setStatus(HostStatus.off);
     } else if (wanted.isEmpty) {
       _setStatus(HostStatus.noServer);
@@ -101,15 +110,34 @@ class HostService extends ChangeNotifier {
   void _dropUnauthorized() {
     for (final s in _sessions.values.toList()) {
       // La que se está yendo cierra sola, después de confirmarle al celular.
-      if (s.verified && !s.leaving && !s.stillAllowed) unawaited(s.close());
+      if (s.verified && !s.leaving && !s.stillAllowed) {
+        unawaited(s.close(manual: true, reason: 'revoked'));
+      }
     }
     _resting.removeWhere((key, _) => !settings.isPaired(key));
+    _grace.removeWhere(
+      (key, _) => !settings.isPaired(key) || settings.isLocked(key),
+    );
   }
 
   /// Cuánto dura una sesión en reposo.
   static const restFor = Duration(hours: 8);
 
+  /// Gracia para reconectar sin pedir aceptación tras un corte involuntario.
+  static const graceFor = Duration(minutes: 2);
+
   final _resting = <String, ({String name, DateTime until})>{};
+  final _grace = <String, DateTime>{};
+  final _disconnectLog = <({DateTime at, String viewer, String reason})>[];
+
+  /// Últimas desconexiones registradas localmente para diagnóstico.
+  List<({DateTime at, String viewer, String reason})> get disconnectLog =>
+      List.unmodifiable(_disconnectLog);
+
+  void recordDisconnect(String viewer, String reason) {
+    _disconnectLog.add((at: now(), viewer: viewer, reason: reason));
+    if (_disconnectLog.length > 30) _disconnectLog.removeAt(0);
+  }
 
   /// Reemplaza al reloj en las pruebas.
   @visibleForTesting
@@ -141,9 +169,27 @@ class HostService extends ChangeNotifier {
 
   bool _isResting(HostSession s) => resting.any((r) => r.key == s.viewerKey);
 
+  void grantGrace(String key) {
+    _grace[key] = now().add(graceFor);
+  }
+
+  void clearGrace(String key) {
+    _grace.remove(key);
+  }
+
+  bool _inGrace(HostSession s) {
+    final key = s.viewerKey;
+    if (key == null) return false;
+    final until = _grace[key];
+    return until != null && until.isAfter(now());
+  }
+
   /// Si alguien tendrá que aceptar aquí a [session].
   bool willAsk(HostSession session) =>
-      !settings.unattended && !session.loggedIn && !_isResting(session);
+      !settings.unattended &&
+      !session.loggedIn &&
+      !_isResting(session) &&
+      !_inGrace(session);
 
   final _loginFailures = <String, ({int count, DateTime until})>{};
 
@@ -161,9 +207,14 @@ class HostService extends ChangeNotifier {
       count: count,
       until: now().add(Duration(minutes: wait)),
     );
+    unawaited(settings.writeLoginFailures(_loginFailures));
   }
 
-  void clearLoginTries(String key) => _loginFailures.remove(key);
+  void clearLoginTries(String key) {
+    if (_loginFailures.remove(key) != null) {
+      unawaited(settings.writeLoginFailures(_loginFailures));
+    }
+  }
 
   final _closing = <Future<void>>{};
 
@@ -206,7 +257,21 @@ class HostService extends ChangeNotifier {
         final s = await Signaling.connect(url);
         if (run != _run) return s.close();
         _signaling = s;
-        s.send({'t': 'host', 'secret': settings.deviceSecret});
+        final nonce = s.serverNonce;
+        if (nonce != null) {
+          final sig = await settings.signer.sign(
+            hostRegisterTranscript(settings.deviceId, nonce),
+          );
+          if (run != _run) return s.close();
+          s.send({
+            't': 'host',
+            'id': settings.deviceId,
+            'pub': settings.signer.publicKey,
+            'sig': sig,
+          });
+        } else {
+          s.send({'t': 'host', 'secret': settings.deviceSecret});
+        }
         await for (final m in s.messages) {
           if (m['t'] == 'registered') {
             failures = 0;
@@ -256,9 +321,12 @@ class HostService extends ChangeNotifier {
     if (pending != null) return false;
     final active = _active;
     if (active != null) {
-      // Quien vuelve tras un corte reemplaza su propia sesión anterior.
-      if (active.connected && !session.sameDevice(active)) return false;
-      await active.close();
+      // Quien vuelve tras un corte reemplaza su propia sesión anterior, o una
+      // sesión que ya está cayendo (incluso si entró con ID y clave).
+      if (active.connected && !active.dropping && !session.sameDevice(active)) {
+        return false;
+      }
+      await active.close(reason: 'replaced');
     }
     return !willAsk(session) || await ask(session);
   }
@@ -286,13 +354,17 @@ class HostService extends ChangeNotifier {
   bool activate(HostSession session) {
     if (_active != null) return false;
     _active = session;
+    _awake.acquire();
     notifyListeners();
     return true;
   }
 
   void onSessionClosed(HostSession session) {
     _sessions.remove(session.sid);
-    if (identical(_active, session)) _active = null;
+    if (identical(_active, session)) {
+      _active = null;
+      _awake.release();
+    }
     notifyListeners();
   }
 
@@ -305,8 +377,10 @@ class HostService extends ChangeNotifier {
   void disconnectViewer() {
     final active = _active;
     if (active == null) return;
-    endRest(active.viewerKey ?? '');
-    unawaited(active.close());
+    final key = active.viewerKey ?? '';
+    endRest(key);
+    clearGrace(key);
+    unawaited(active.close(manual: true, reason: 'manual'));
   }
 
   void _endAll() {
@@ -332,6 +406,7 @@ class HostService extends ChangeNotifier {
     _endAll();
     // Un fallo al cerrar una no debe impedir esperar el resto.
     await Future.wait([for (final c in _closing) c.catchError((_) {})]);
+    _awake.release();
     await _injector?.close();
   }
 
@@ -345,6 +420,7 @@ class HostService extends ChangeNotifier {
     _signaling?.close();
     _signaling = null;
     _endAll();
+    _awake.release();
     _injector?.dispose();
     super.dispose();
   }

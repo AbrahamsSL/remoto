@@ -193,9 +193,11 @@ class PortalSession {
         final result = await _askPermission(session, true, token, timeout);
         await tokens.write(result['restore_token']?.asString());
         return result;
-      } catch (_) {
-        // El permiso guardado ya no sirve, o el usuario no quiere continuar.
-        if (token != null) await tokens.write(null);
+      } catch (e) {
+        // Solo borra el permiso si el usuario/portal lo rechazó explícitamente
+        // o si se canceló tras agotarse la gracia (salió el diálogo). Ante
+        // errores transitorios o sin respuesta, conservarlo evita reautorizar.
+        if (token != null && _shouldClearToken(e)) await tokens.write(null);
         rethrow;
       }
     } finally {
@@ -203,6 +205,11 @@ class PortalSession {
       done.complete(before);
     }
   }
+
+  static bool _shouldClearToken(Object e) =>
+      e is PortalException &&
+      e.error == PortalError.denied &&
+      e.detail != 'sin respuesta';
 
   Future<Map<String, DBusValue>> _askPermission(
     DBusObjectPath session,

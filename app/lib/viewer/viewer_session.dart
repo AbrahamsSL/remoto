@@ -111,7 +111,9 @@ class ViewerSession extends ChangeNotifier {
   final _candidates = <RTCIceCandidate>[];
   final _localCandidates = <RTCIceCandidate>[];
   bool _remoteSet = false, _offerSent = false, _disposed = false;
-  Timer? _timeout, _dropTimer;
+  bool _remoteManualClose = false;
+  Timer? _timeout, _dropTimer, _pingTimer;
+  DateTime? _lastActivity;
 
   static const errors = {
     'offline':
@@ -388,12 +390,14 @@ class ViewerSession extends ChangeNotifier {
     channel.onDataChannelState = (s) {
       if (s == RTCDataChannelState.RTCDataChannelOpen) {
         send({'t': 'quality', 'mode': _quality.code});
+        _startHeartbeat();
       }
       if (s == RTCDataChannelState.RTCDataChannelClosed) {
-        // Tras un corte, el otro equipo cierra por su cuenta.
+        // Si el otro equipo cerró manualmente ("Desconectar"), no reintentar;
+        // si fue un corte de red o cierre inesperado, reintentar si conectó.
         _end(
           'El otro equipo cerró la conexión.',
-          retry: _dropTimer?.isActive ?? false,
+          retry: !_remoteManualClose && wasConnected,
         );
       }
     };
@@ -431,7 +435,14 @@ class ViewerSession extends ChangeNotifier {
   }
 
   void _onControl(Json m) {
+    _lastActivity = DateTime.now();
     switch (m['t']) {
+      case 'ping':
+        send({'t': 'pong', if (m['id'] != null) 'id': m['id']});
+      case 'pong':
+        break;
+      case 'bye' when m['reason'] == 'manual':
+        _remoteManualClose = true;
       case 'info':
         info = RemoteInfo(m);
         notifyListeners();
@@ -440,6 +451,21 @@ class ViewerSession extends ChangeNotifier {
       case 'clip' when m['s'] is String:
         onClipboard?.call(m['s'] as String);
     }
+  }
+
+  void _startHeartbeat() {
+    _pingTimer?.cancel();
+    _lastActivity = DateTime.now();
+    _pingTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (phase != ViewerPhase.connected || _disposed) return;
+      final last = _lastActivity;
+      if (last != null &&
+          DateTime.now().difference(last) > const Duration(seconds: 15)) {
+        _end('La conexión dejó de responder.', retry: true);
+        return;
+      }
+      send({'t': 'ping'});
+    });
   }
 
   void _finishLeave(bool ok) {
@@ -511,6 +537,7 @@ class ViewerSession extends ChangeNotifier {
     _timeout?.cancel();
     _dropTimer?.cancel();
     _statsTimer?.cancel();
+    _pingTimer?.cancel();
     final sid = _sid;
     if (sid != null) _signaling?.end(sid);
     _signaling?.close();

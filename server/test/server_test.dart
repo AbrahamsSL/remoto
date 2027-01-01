@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:remoto_protocol/pairing.dart';
 import 'package:remoto_protocol/remoto_protocol.dart';
 import 'package:remoto_server/server.dart';
 import 'package:test/test.dart';
@@ -159,20 +160,138 @@ void main() {
     expect((await get('/%2e%2e/secreto')).$1, 404);
     expect((await get('/..%2fsecreto')).$1, 404);
     expect((await get('/nada')).$1, 404);
+
+    // Secuencia UTF-8 inválida en la ruta: debe responder 400 (y no 500).
+    final raw = await Socket.connect('127.0.0.1', server.port);
+    raw.write(
+      'GET /%C0%AF HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n',
+    );
+    final rawResp = await utf8.decodeStream(raw);
+    await raw.close();
+    expect(rawResp.split('\r\n').first, contains('400'));
+
+    final req = await http.get('127.0.0.1', server.port, '/');
+    final resp = await req.close();
+    await resp.drain<void>();
+    expect(resp.headers.value('content-security-policy'), contains("default-src 'self'"));
+    expect(resp.headers.value('referrer-policy'), 'no-referrer');
   });
 
-  test('credenciales TURN temporales', () {
+  test('credenciales TURN temporales (2h) y diferidas hasta autenticar', () async {
     final c = ServerConfig.fromEnv({
       'TURN_URLS': 'turn:t.example:3478',
       'TURN_SECRET': 's',
     });
     final turn = c.iceServers(DateTime.fromMillisecondsSinceEpoch(0)).last;
-    expect(turn['username'], '43200:remoto');
+    expect(turn['username'], '7200:remoto');
     expect(turn['credential'], isNotEmpty);
     expect(
       () => ServerConfig.fromEnv({'TURN_URLS': 'turn:x'}),
       throwsArgumentError,
     );
+
+    await start(
+      const ServerConfig(
+        listenAddress: _local,
+        port: 0,
+        turnUrls: ['turn:t.example:3478'],
+        turnSecret: 'secreto-turn',
+      ),
+    );
+    final anon = Client(
+      await WebSocket.connect('ws://127.0.0.1:${server.port}/ws'),
+    );
+    final initialIce = await anon.next();
+    expect(initialIce['t'], 'ice');
+    expect(
+      (initialIce['servers'] as List).any(
+        (s) => (s as Map).containsKey('credential'),
+      ),
+      isFalse,
+      reason: 'un cliente anónimo no debe recibir credenciales TURN',
+    );
+    anon.send({'t': 'host', 'secret': randomHex(32)});
+    expect((await anon.next())['t'], 'registered');
+    final authIce = await anon.next();
+    expect(authIce['t'], 'ice');
+    expect(
+      (authIce['servers'] as List).any(
+        (s) => (s as Map).containsKey('credential'),
+      ),
+      isTrue,
+    );
+  });
+
+  test('registro firmado impide suplantar un ID de 9 dígitos', () async {
+    await start();
+    final realSigner = await Ed25519Signer.fromSeed(Ed25519Signer.newSeed());
+    final attacker = await Ed25519Signer.fromSeed(Ed25519Signer.newSeed());
+    const id = '123456789';
+
+    Future<Client> openWithNonce(void Function(String) onNonce) async {
+      final c = Client(
+        await WebSocket.connect('ws://127.0.0.1:${server.port}/ws'),
+      );
+      final ice = await c.next();
+      onNonce(ice['nonce'] as String);
+      return c;
+    }
+
+    late String n1;
+    final h1 = await openWithNonce((n) => n1 = n);
+    h1.send({
+      't': 'host',
+      'id': id,
+      'pub': realSigner.publicKey,
+      'sig': await realSigner.sign(hostRegisterTranscript(id, n1)),
+    });
+    expect(await h1.next(), {'t': 'registered', 'id': id});
+
+    // Un atacante con otra llave no puede desplazar al host real.
+    late String n2;
+    final bad = await openWithNonce((n) => n2 = n);
+    bad.send({
+      't': 'host',
+      'id': id,
+      'pub': attacker.publicKey,
+      'sig': await attacker.sign(hostRegisterTranscript(id, n2)),
+    });
+    expect((await bad.next())['code'], 'id_taken');
+    await expectLater(bad.next(), throwsStateError);
+    expect(bad.ws.closeCode, 4002);
+
+    // El host real sigue activo y puede reconectar con su propia llave.
+    late String n3;
+    final h2 = await openWithNonce((n) => n3 = n);
+    h2.send({
+      't': 'host',
+      'id': id,
+      'pub': realSigner.publicKey,
+      'sig': await realSigner.sign(hostRegisterTranscript(id, n3)),
+    });
+    expect(await h2.next(), {'t': 'registered', 'id': id});
+    await expectLater(h1.next(), throwsStateError);
+    expect(h1.ws.closeCode, 4001);
+  });
+
+  test('limita las sesiones simultáneas por IP en un mismo host', () async {
+    await start(
+      const ServerConfig(
+        listenAddress: _local,
+        port: 0,
+        maxSessionsPerIpPerHost: 2,
+      ),
+    );
+    final (_, id) = await host();
+    final v1 = await Client.open(server.port);
+    final v2 = await Client.open(server.port);
+    final v3 = await Client.open(server.port);
+    v1.send({'t': 'join', 'id': id});
+    expect((await v1.next())['t'], 'joined');
+    v2.send({'t': 'join', 'id': id});
+    expect((await v2.next())['t'], 'joined');
+    v3.send({'t': 'join', 'id': id});
+    expect((await v3.next())['code'], 'busy');
   });
 
   group('LISTEN_ADDRESS', () {

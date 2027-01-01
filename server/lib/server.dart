@@ -7,10 +7,21 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:remoto_protocol/pairing.dart';
 import 'package:remoto_protocol/remoto_protocol.dart';
 
 const _maxMessage = 64 * 1024;
 const _maxSessionsPerHost = 5;
+const _turnTtlSeconds = 2 * 3600;
+const _csp =
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "connect-src 'self' ws: wss:; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'";
 
 /// La configuración no permite arrancar. El mensaje es para quien lo instala.
 class ServerStartException implements Exception {
@@ -31,6 +42,8 @@ class ServerConfig {
     this.turnSecret,
     this.joinsPerMinute = 20,
     this.connectionsPerIp = 50,
+    this.maxHosts = 5000,
+    this.maxSessionsPerIpPerHost = 2,
   });
 
   factory ServerConfig.fromEnv(Map<String, String> env) {
@@ -74,18 +87,23 @@ class ServerConfig {
   final String? turnSecret;
   final int joinsPerMinute;
   final int connectionsPerIp;
+  final int maxHosts;
+  final int maxSessionsPerIpPerHost;
 
-  List<Map<String, Object>> iceServers(DateTime now) {
+  bool get hasTurn => turnSecret != null && turnUrls.isNotEmpty;
+
+  List<Map<String, Object>> iceServers(DateTime now, {bool includeTurn = true}) {
     final secret = turnSecret;
     return [
       if (stunUrls.isNotEmpty) {'urls': stunUrls},
-      if (secret != null && turnUrls.isNotEmpty) _turn(secret, now),
+      if (includeTurn && secret != null && turnUrls.isNotEmpty)
+        _turn(secret, now),
     ];
   }
 
-  // Credenciales temporales de coturn (use-auth-secret): válidas 12 horas.
+  // Credenciales temporales de coturn (use-auth-secret): válidas 2 horas.
   Map<String, Object> _turn(String secret, DateTime now) {
-    final user = '${now.millisecondsSinceEpoch ~/ 1000 + 12 * 3600}:remoto';
+    final user = '${now.millisecondsSinceEpoch ~/ 1000 + _turnTtlSeconds}:remoto';
     final mac = Hmac(sha1, utf8.encode(secret)).convert(utf8.encode(user));
     return {
       'urls': turnUrls,
@@ -102,10 +120,13 @@ class _Session {
 }
 
 class _Conn {
-  _Conn(this.socket, this.ip);
+  _Conn(this.socket, this.ip, this.nonce);
   final WebSocket socket;
   final String ip;
+  final String nonce;
   String? hostId;
+  String? hostKey;
+  String? hostSecretHash;
   final sessions = <String, _Session>{};
 
   bool _closed = false;
@@ -132,6 +153,7 @@ class RemotoServer {
   final ServerConfig config;
   final HttpServer _http;
   final _hosts = <String, _Conn>{};
+  final _knownHostKeys = <String, String>{};
   final _connsByIp = <String, int>{};
   final _joins = <String, List<DateTime>>{};
   final _open = <_Conn>{};
@@ -232,11 +254,16 @@ class RemotoServer {
       rethrow;
     }
     socket.pingInterval = const Duration(seconds: 20);
-    final conn = _Conn(socket, ip);
+    final conn = _Conn(socket, ip, randomHex(16));
     _open.add(conn);
-    conn.send({'t': 'ice', 'servers': config.iceServers(DateTime.now())});
+    // Sin credenciales TURN antes de autenticar/unirse: evita cosecha anónima.
+    conn.send({
+      't': 'ice',
+      'servers': config.iceServers(DateTime.now(), includeTurn: false),
+      'nonce': conn.nonce,
+    });
     socket.listen(
-      (data) => _onData(conn, data),
+      (data) => unawaited(_onData(conn, data)),
       onDone: () => _drop(conn),
       onError: (_) {},
       cancelOnError: false,
@@ -248,7 +275,7 @@ class RemotoServer {
     n <= 0 ? _connsByIp.remove(ip) : _connsByIp[ip] = n;
   }
 
-  void _onData(_Conn c, Object? data) {
+  Future<void> _onData(_Conn c, Object? data) async {
     if (data is! String || data.length > _maxMessage) {
       c.close(WebSocketStatus.messageTooBig);
       return;
@@ -262,6 +289,14 @@ class RemotoServer {
     }
     if (m is! Map) return;
     switch (m) {
+      case {
+            't': 'host',
+            'id': final String id,
+            'pub': final String pub,
+            'sig': final String sig,
+          }
+          when parseDeviceId(id) == id && isPublicKey(pub):
+        await _registerSignedHost(c, id, pub, sig);
       case {'t': 'host', 'secret': final String secret}
           when secret.length >= 32 && secret.length <= 128:
         _registerHost(c, secret);
@@ -278,17 +313,76 @@ class RemotoServer {
     }
   }
 
+  Future<void> _registerSignedHost(
+    _Conn c,
+    String id,
+    String pub,
+    String sig,
+  ) async {
+    if (c.hostId != null) return;
+    final ok = await verifySignature(
+      pub,
+      hostRegisterTranscript(id, c.nonce),
+      sig,
+    );
+    if (!ok || c._closed) {
+      c.send({'t': 'error', 'code': 'signature'});
+      c.close(4002, 'signature');
+      return;
+    }
+    final old = _hosts[id];
+    final knownKey = _knownHostKeys[id];
+    if ((old != null && old.hostKey != pub) ||
+        (knownKey != null && knownKey != pub)) {
+      c.send({'t': 'error', 'code': 'id_taken'});
+      c.close(4002, 'id_taken');
+      return;
+    }
+    if (old == null && _hosts.length >= config.maxHosts) {
+      c.send({'t': 'error', 'code': 'busy'});
+      return;
+    }
+    _hosts[id] = c;
+    _knownHostKeys[id] = pub;
+    c.hostId = id;
+    c.hostKey = pub;
+    if (old != null) old.close(4001, 'replaced');
+    c.send({'t': 'registered', 'id': id});
+    if (config.hasTurn) {
+      c.send({'t': 'ice', 'servers': config.iceServers(DateTime.now())});
+    }
+  }
+
   void _registerHost(_Conn c, String secret) {
     if (c.hostId != null) return;
     final id = deviceIdFromSecret(secret);
+    final secretHash = sha256.convert(utf8.encode(secret)).toString();
     final old = _hosts[id];
+    // Impide desplazar un host legítimo probando otro secreto que colisione
+    // en los 9 dígitos del ID, o sobre un ID ya vinculado a una llave Ed25519.
+    if (_knownHostKeys.containsKey(id) ||
+        (old != null &&
+            (old.hostSecretHash == null ||
+                !sameMac(old.hostSecretHash!, secretHash)))) {
+      c.send({'t': 'error', 'code': 'id_taken'});
+      c.close(4002, 'id_taken');
+      return;
+    }
+    if (old == null && _hosts.length >= config.maxHosts) {
+      c.send({'t': 'error', 'code': 'busy'});
+      return;
+    }
     _hosts[id] = c;
     c.hostId = id;
+    c.hostSecretHash = secretHash;
     // Mismo equipo que se reconectó: la conexión anterior ya no sirve.
     if (old != null) {
       old.close(4001, 'replaced');
     }
     c.send({'t': 'registered', 'id': id});
+    if (config.hasTurn) {
+      c.send({'t': 'ice', 'servers': config.iceServers(DateTime.now())});
+    }
   }
 
   void _join(_Conn c, String id) {
@@ -305,7 +399,11 @@ class RemotoServer {
       c.send({'t': 'error', 'code': 'offline'});
       return;
     }
-    if (host.sessions.length >= _maxSessionsPerHost || c.sessions.isNotEmpty) {
+    final sameIpOnHost =
+        host.sessions.values.where((s) => s.viewer.ip == c.ip).length;
+    if (host.sessions.length >= _maxSessionsPerHost ||
+        sameIpOnHost >= config.maxSessionsPerIpPerHost ||
+        c.sessions.isNotEmpty) {
       c.send({'t': 'error', 'code': 'busy'});
       return;
     }
@@ -313,6 +411,9 @@ class RemotoServer {
     host.sessions[s.id] = s;
     c.sessions[s.id] = s;
     c.send({'t': 'joined', 'sid': s.id});
+    if (config.hasTurn) {
+      c.send({'t': 'ice', 'servers': config.iceServers(DateTime.now())});
+    }
     host.send({'t': 'peer', 'sid': s.id});
   }
 
@@ -355,7 +456,17 @@ class RemotoServer {
       return res.close();
     }
     final rootPath = Directory(root).resolveSymbolicLinksSync();
-    var file = File('$rootPath${Uri.decodeComponent(r.uri.path)}');
+    final String decodedPath;
+    try {
+      decodedPath = Uri.decodeComponent(r.uri.path);
+    } on FormatException {
+      res.statusCode = HttpStatus.badRequest;
+      return res.close();
+    } on ArgumentError {
+      res.statusCode = HttpStatus.badRequest;
+      return res.close();
+    }
+    var file = File('$rootPath$decodedPath');
     if (r.uri.path.endsWith('/')) file = File('${file.path}index.html');
     if (!file.existsSync() ||
         !file.resolveSymbolicLinksSync().startsWith('$rootPath/')) {
@@ -367,6 +478,8 @@ class RemotoServer {
       ..set('content-type', _types[ext] ?? 'application/octet-stream')
       ..set('x-content-type-options', 'nosniff')
       ..set('x-frame-options', 'DENY')
+      ..set('referrer-policy', 'no-referrer')
+      ..set('content-security-policy', _csp)
       ..set('cache-control', 'no-cache')
       ..contentLength = file.lengthSync();
     if (r.method == 'GET') await res.addStream(file.openRead());

@@ -38,6 +38,15 @@ class HostSession {
   String viewerName = '';
   bool connected = false;
 
+  /// Llegó a estar conectado alguna vez (distinto de intentos fallidos).
+  bool wasConnected = false;
+
+  /// Cerrada explícitamente desde este equipo o por revocación: no da gracia.
+  bool manualDisconnect = false;
+
+  /// En espera de corte tras `Disconnected` (permite reemplazo rápido).
+  bool get dropping => _dropTimer?.isActive ?? false;
+
   /// Ya demostró quién es, con su llave ([viewerKey]) o con la clave.
   bool verified = false;
   String? viewerKey;
@@ -64,7 +73,9 @@ class HostSession {
 
   bool _answered = false;
   bool _committed = false;
-  Timer? _timeout, _dropTimer;
+  Timer? _timeout, _dropTimer, _pingTimer;
+  DateTime? _lastActivity;
+  String _closeReason = 'drop';
   RTCPeerConnection? _pc;
   RTCDataChannel? _channel;
   RTCRtpSender? _sender;
@@ -368,18 +379,45 @@ class HostSession {
     switch (s) {
       case RTCPeerConnectionState.RTCPeerConnectionStateConnected:
         connected = true;
+        wasConnected = true;
         _timeout?.cancel();
+        _startHeartbeat();
         // Recién aquí existen todos los parámetros de envío.
         unawaited(_tuneQuality());
       case RTCPeerConnectionState.RTCPeerConnectionStateDisconnected:
         // Un corte breve de red se recupera solo; soltar teclas por si acaso.
+        _stopHeartbeat();
         _input?.releaseAll();
-        _dropTimer = Timer(const Duration(seconds: 10), close);
+        _dropTimer = Timer(
+          const Duration(seconds: 10),
+          () => unawaited(close(reason: 'drop')),
+        );
       case RTCPeerConnectionState.RTCPeerConnectionStateFailed:
       case RTCPeerConnectionState.RTCPeerConnectionStateClosed:
-        unawaited(close());
+        unawaited(close(reason: 'failed'));
       default:
     }
+  }
+
+  void _startHeartbeat() {
+    if (_channel?.state != RTCDataChannelState.RTCDataChannelOpen) return;
+    _pingTimer?.cancel();
+    _lastActivity = DateTime.now();
+    _pingTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (_closed.isCompleted || !connected) return;
+      final last = _lastActivity;
+      if (last != null &&
+          DateTime.now().difference(last) > const Duration(seconds: 15)) {
+        unawaited(close(reason: 'timeout'));
+        return;
+      }
+      _send({'t': 'ping'});
+    });
+  }
+
+  void _stopHeartbeat() {
+    _pingTimer?.cancel();
+    _pingTimer = null;
   }
 
   void _onChannel(RTCDataChannel channel) {
@@ -400,11 +438,17 @@ class HostSession {
       }
     };
     channel.onDataChannelState = (s) {
-      if (s == RTCDataChannelState.RTCDataChannelOpen) unawaited(_sendInfo());
-      if (s == RTCDataChannelState.RTCDataChannelClosed) unawaited(close());
+      if (s == RTCDataChannelState.RTCDataChannelOpen) {
+        unawaited(_sendInfo());
+        if (connected) _startHeartbeat();
+      }
+      if (s == RTCDataChannelState.RTCDataChannelClosed) {
+        unawaited(close(reason: 'channel_closed'));
+      }
     };
     if (channel.state == RTCDataChannelState.RTCDataChannelOpen) {
       unawaited(_sendInfo());
+      if (connected) _startHeartbeat();
     }
   }
 
@@ -436,6 +480,7 @@ class HostSession {
     try {
       if (mode == 'lock' && service.settings.login != null) {
         service.endRest(key);
+        service.clearGrace(key);
         await service.settings.lockDevice(key);
       } else if (mode == 'rest') {
         service.rest(this);
@@ -459,8 +504,13 @@ class HostSession {
 
   @visibleForTesting
   void onControl(Json m) {
+    _lastActivity = DateTime.now();
     if (leaving) return;
     switch (m['t']) {
+      case 'ping':
+        _send({'t': 'pong', if (m['id'] != null) 'id': m['id']});
+      case 'pong':
+        break;
       case 'leave':
         unawaited(_onLeave(m['mode']));
       case 'monitor':
@@ -506,8 +556,13 @@ class HostSession {
   Future<void>? _closing;
 
   /// Termina cuando todo quedó cerrado, también si otro ya la estaba cerrando.
-  Future<void> close() {
+  Future<void> close({bool manual = false, String reason = 'drop'}) {
+    if (manual) manualDisconnect = true;
     if (_closed.isCompleted) return _closing ?? Future.value();
+    _closeReason = manual ? 'manual' : reason;
+    if (manual && _channel?.state == RTCDataChannelState.RTCDataChannelOpen) {
+      _send({'t': 'bye', 'reason': 'manual'});
+    }
     final done = _closing = _close();
     service.trackClosing(done);
     return done;
@@ -515,11 +570,23 @@ class HostSession {
 
   Future<void> _close() async {
     _closed.complete();
+    final hadConnected = connected || wasConnected;
     connected = false;
     _leaveTimer?.cancel();
     _timeout?.cancel();
     _dropTimer?.cancel();
+    _stopHeartbeat();
     _input?.releaseAll();
+    if (hadConnected) {
+      service.recordDisconnect(
+        viewerName,
+        manualDisconnect ? 'manual' : _closeReason,
+      );
+      final key = viewerKey;
+      if (key != null && !manualDisconnect && !leaving && stillAllowed) {
+        service.grantGrace(key);
+      }
+    }
     service.onSessionClosed(this);
     signaling.end(sid);
     try {

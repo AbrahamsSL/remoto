@@ -60,6 +60,15 @@ class HomePage extends StatelessWidget {
                               'poder conectarse.',
                           action: 'Configurar',
                           onPressed: () => _openSettings(context, settings),
+                        )
+                      else if (isInsecureServerUrl(settings.serverUrl))
+                        _Notice(
+                          text:
+                              'El servidor usa ws:// sin cifrar fuera de '
+                              'Tailscale. En redes abiertas conviene usar '
+                              'wss:// o conectar por Tailscale.',
+                          action: 'Cambiar',
+                          onPressed: () => _openSettings(context, settings),
                         ),
                       if (host.pending case final request?)
                         Padding(
@@ -473,7 +482,8 @@ class _ShareCard extends StatelessWidget {
             onChanged: settings.setAllowAccessKey,
             title: const Text('Aceptar también ID y clave'),
             subtitle: const Text(
-              'Menos seguro: entra cualquiera que los tenga, sin emparejar.',
+              'Menos seguro: entra cualquiera que los tenga, sin emparejar ni '
+              'pasar por el bloqueo de sesión.',
             ),
           ),
           if (settings.allowAccessKey) ...[
