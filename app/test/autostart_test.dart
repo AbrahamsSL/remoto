@@ -64,4 +64,42 @@ void main() {
     await a.setEnabled(true);
     expect(await a.isEnabled(), isTrue);
   });
+
+  test('al abrir una versión nueva desde otra carpeta actualiza Exec si estaba activo',
+      () async {
+    final temp = await Directory.systemTemp.createTemp('remoto_autostart_');
+    addTearDown(() => temp.delete(recursive: true));
+
+    final v1 = LinuxAutostart(
+      autostartDir: temp.path,
+      executablePath: '/opt/remoto-v1/remoto',
+    );
+    await v1.setEnabled(true);
+    expect(await v1.desktopFile.readAsString(), contains('/opt/remoto-v1/remoto'));
+
+    final v2 = LinuxAutostart(
+      autostartDir: temp.path,
+      executablePath: '/opt/remoto-v2/remoto',
+    );
+    expect(await v2.isEnabled(), isTrue);
+    await v2.setEnabled(true);
+    final updated = await v2.desktopFile.readAsString();
+    expect(updated, contains('Exec="/opt/remoto-v2/remoto"'));
+    expect(updated, isNot(contains('/opt/remoto-v1/remoto')));
+  });
+
+  test('no reactiva el arranque si el escritorio dejó Hidden = true con espacios',
+      () async {
+    final a = await enabled('/opt/remoto-v1/remoto');
+    await a.desktopFile.writeAsString('Hidden = true \n', mode: FileMode.append);
+
+    final v2 = LinuxAutostart(
+      autostartDir: a.desktopFile.parent.path,
+      executablePath: '/opt/remoto-v2/remoto',
+    );
+    // Misma condición que usa Autostart.refresh(): solo reescribe si isEnabled().
+    expect(await v2.isEnabled(), isFalse);
+    if (await v2.isEnabled()) await v2.setEnabled(true);
+    expect(await v2.desktopFile.readAsString(), contains('/opt/remoto-v1/remoto'));
+  });
 }
