@@ -101,9 +101,11 @@ class ServerConfig {
     ];
   }
 
-  // Credenciales temporales de coturn (use-auth-secret): válidas 2 horas.
+  // Credenciales temporales de coturn (use-auth-secret): válidas 2 horas,
+  // con identificador único por emisión para que --user-quota aplique por par.
   Map<String, Object> _turn(String secret, DateTime now) {
-    final user = '${now.millisecondsSinceEpoch ~/ 1000 + _turnTtlSeconds}:remoto';
+    final user =
+        '${now.millisecondsSinceEpoch ~/ 1000 + _turnTtlSeconds}:remoto-${randomHex(4)}';
     final mac = Hmac(sha1, utf8.encode(secret)).convert(utf8.encode(user));
     return {
       'urls': turnUrls,
@@ -403,7 +405,18 @@ class RemotoServer {
       return;
     }
     recent.add(now);
-    final host = (hostKey != null ? _hostsByKey[hostKey] : null) ?? _hosts[id];
+    _Conn? host;
+    if (hostKey != null) {
+      host = _hostsByKey[hostKey];
+      // Solo respaldar con `_hosts[id]` si es un host legado sin `hostKey`;
+      // nunca entregar un host registrado con otra llave pública.
+      if (host == null) {
+        final legacy = _hosts[id];
+        if (legacy != null && legacy.hostKey == null) host = legacy;
+      }
+    } else {
+      host = _hosts[id];
+    }
     if (host == null) {
       c.send({'t': 'error', 'code': 'offline'});
       return;

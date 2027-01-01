@@ -91,7 +91,7 @@ class _PairingPageState extends State<PairingPage> {
     _signaling = s;
     // Cerrar termina el ciclo de abajo.
     _timeout = Timer(const Duration(seconds: 75), s.close);
-    s.send({'t': 'join', 'id': code.deviceId});
+    s.send({'t': 'join', 'id': code.deviceId, 'hostKey': code.hostKey});
     String? sid;
     ViewerAuth? auth;
     var revealed = false;

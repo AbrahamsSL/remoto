@@ -183,7 +183,7 @@ void main() {
       'TURN_SECRET': 's',
     });
     final turn = c.iceServers(DateTime.fromMillisecondsSinceEpoch(0)).last;
-    expect(turn['username'], '7200:remoto');
+    expect(turn['username'], startsWith('7200:remoto-'));
     expect(turn['credential'], isNotEmpty);
     expect(
       () => ServerConfig.fromEnv({'TURN_URLS': 'turn:x'}),

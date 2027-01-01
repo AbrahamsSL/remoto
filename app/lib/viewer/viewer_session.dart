@@ -425,6 +425,11 @@ class ViewerSession extends ChangeNotifier {
       case RTCPeerConnectionState.RTCPeerConnectionStateConnected:
         _timeout?.cancel();
         if (phase == ViewerPhase.ended) return;
+        if (_peerSupportsPing) {
+          _lastPongWatch
+            ..reset()
+            ..start();
+        }
         phase = ViewerPhase.connected;
         wasConnected = true;
         _startStats();

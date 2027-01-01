@@ -386,6 +386,11 @@ class HostSession {
         connected = true;
         wasConnected = true;
         _timeout?.cancel();
+        if (_peerSupportsPing) {
+          _lastPongWatch
+            ..reset()
+            ..start();
+        }
         _startHeartbeat();
         // Recién aquí existen todos los parámetros de envío.
         unawaited(_tuneQuality());
