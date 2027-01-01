@@ -466,6 +466,23 @@ void main() {
       await until(() => host.connectedTo == null);
       expect(host.disconnectLog.last.reason, 'manual');
       expect(host.willAsk(probe), isTrue, reason: 'Desconectar exige aceptar');
+
+      // Fin de captura desde el escritorio tampoco da gracia.
+      final s3 = await connected();
+      await s3.close(manual: true, reason: 'capture_ended');
+      expect(host.willAsk(probe), isTrue, reason: 'fin de captura sin gracia');
+
+      // Cierre limpio del DataChannel desde el visor tampoco da gracia.
+      final s4 = await connected();
+      await s4.close(reason: 'channel_closed');
+      expect(host.willAsk(probe), isTrue, reason: 'channel_closed sin gracia');
+
+      // Terminar reposo también borra cualquier gracia vigente.
+      final s5 = await connected();
+      await s5.close(reason: 'drop');
+      expect(host.willAsk(probe), isFalse);
+      host.endRest(key.publicKey);
+      expect(host.willAsk(probe), isTrue, reason: 'endRest borra gracia');
     },
   );
 
@@ -495,6 +512,8 @@ void main() {
     expect(isInsecureServerUrl('ws://192.168.1.10:8080/ws'), isTrue);
     expect(isInsecureServerUrl('ws://ejemplo.cl:8080/ws'), isTrue);
     expect(isInsecureServerUrl('ws://100.80.12.34:8080/ws'), isFalse);
+    expect(isInsecureServerUrl('ws://mi-pc.tailnet.ts.net:8080/ws'), isFalse);
+    expect(isInsecureServerUrl('ws://[fd7a:115c:a1e0::1]:8080/ws'), isFalse);
     expect(isInsecureServerUrl('ws://localhost:8080/ws'), isFalse);
     expect(isInsecureServerUrl('ws://127.0.0.1:8080/ws'), isFalse);
     expect(isInsecureServerUrl('wss://remoto.ejemplo.cl/ws'), isFalse);

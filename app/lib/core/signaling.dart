@@ -129,12 +129,18 @@ String? normalizeServerUrl(String input) {
 }
 
 /// `true` si [url] usa WebSocket sin cifrar (`ws://`) fuera de `localhost` y
-/// del rango Tailscale (`100.64.0.0/10`), donde el tráfico iría en claro.
+/// de Tailscale (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`).
 bool isInsecureServerUrl(String url) {
   final uri = Uri.tryParse(url);
   if (uri == null || uri.scheme != 'ws') return false;
   final h = uri.host.toLowerCase();
-  if (h == 'localhost' || h == '127.0.0.1' || h == '::1') return false;
+  if (h == 'localhost' ||
+      h == '127.0.0.1' ||
+      h == '::1' ||
+      h.endsWith('.ts.net') ||
+      h.startsWith('fd7a:115c:a1e0:')) {
+    return false;
+  }
   final parts = h.split('.');
   if (parts.length == 4) {
     final a = int.tryParse(parts[0]);

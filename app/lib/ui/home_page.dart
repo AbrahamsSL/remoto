@@ -357,6 +357,10 @@ class _ShareCard extends StatelessWidget {
         'Remoto se abrió dos veces en este equipo. Cierra la otra ventana.',
         theme.colorScheme.error,
       ),
+      HostStatus.rejected => (
+        'El servidor rechazó el registro de este equipo. Reintenta más tarde.',
+        theme.colorScheme.error,
+      ),
     };
     return _Section(
       title: 'Este equipo',

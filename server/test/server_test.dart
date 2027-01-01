@@ -222,23 +222,32 @@ void main() {
     );
   });
 
-  test('registro firmado impide suplantar un ID de 9 dígitos', () async {
+  test('registro firmado protege por llave pública incluso si otro ocupa el ID', () async {
     await start();
     final realSigner = await Ed25519Signer.fromSeed(Ed25519Signer.newSeed());
     final attacker = await Ed25519Signer.fromSeed(Ed25519Signer.newSeed());
     const id = '123456789';
 
-    Future<Client> openWithNonce(void Function(String) onNonce) async {
+    Future<(Client, String)> openWithNonce() async {
       final c = Client(
         await WebSocket.connect('ws://127.0.0.1:${server.port}/ws'),
       );
       final ice = await c.next();
-      onNonce(ice['nonce'] as String);
-      return c;
+      return (c, ice['nonce'] as String);
     }
 
-    late String n1;
-    final h1 = await openWithNonce((n) => n1 = n);
+    // Un atacante se adelanta al ID tras un reinicio.
+    final (bad, nBad) = await openWithNonce();
+    bad.send({
+      't': 'host',
+      'id': id,
+      'pub': attacker.publicKey,
+      'sig': await attacker.sign(hostRegisterTranscript(id, nBad)),
+    });
+    expect(await bad.next(), {'t': 'registered', 'id': id});
+
+    // El host real registra su llave Ed25519 y queda disponible por hostKey.
+    final (h1, n1) = await openWithNonce();
     h1.send({
       't': 'host',
       'id': id,
@@ -247,31 +256,48 @@ void main() {
     });
     expect(await h1.next(), {'t': 'registered', 'id': id});
 
-    // Un atacante con otra llave no puede desplazar al host real.
-    late String n2;
-    final bad = await openWithNonce((n) => n2 = n);
-    bad.send({
-      't': 'host',
-      'id': id,
-      'pub': attacker.publicKey,
-      'sig': await attacker.sign(hostRegisterTranscript(id, n2)),
-    });
-    expect((await bad.next())['code'], 'id_taken');
-    await expectLater(bad.next(), throwsStateError);
-    expect(bad.ws.closeCode, 4002);
+    // Un visor emparejado que busca por hostKey llega al host real, no al atacante.
+    final v = await Client.open(server.port);
+    v.send({'t': 'join', 'id': id, 'hostKey': realSigner.publicKey});
+    final joined = await v.next();
+    expect(joined['t'], 'joined');
+    expect(await h1.next(), {'t': 'peer', 'sid': joined['sid']});
 
-    // El host real sigue activo y puede reconectar con su propia llave.
-    late String n3;
-    final h2 = await openWithNonce((n) => n3 = n);
+    // El host real puede reconectar y reemplazar solo su propia conexión.
+    final (h2, n2) = await openWithNonce();
     h2.send({
       't': 'host',
       'id': id,
       'pub': realSigner.publicKey,
-      'sig': await realSigner.sign(hostRegisterTranscript(id, n3)),
+      'sig': await realSigner.sign(hostRegisterTranscript(id, n2)),
     });
     expect(await h2.next(), {'t': 'registered', 'id': id});
     await expectLater(h1.next(), throwsStateError);
     expect(h1.ws.closeCode, 4001);
+  });
+
+  test('doble registro o desconexión durante verificación no deja hosts fantasma', () async {
+    await start();
+    final signer = await Ed25519Signer.fromSeed(Ed25519Signer.newSeed());
+    const id = '987654321';
+    final c = Client(
+      await WebSocket.connect('ws://127.0.0.1:${server.port}/ws'),
+    );
+    final nonce = (await c.next())['nonce'] as String;
+    final msg = {
+      't': 'host',
+      'id': id,
+      'pub': signer.publicKey,
+      'sig': await signer.sign(hostRegisterTranscript(id, nonce)),
+    };
+    c.send(msg);
+    c.send(msg);
+    await c.ws.close();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    final v = await Client.open(server.port);
+    v.send({'t': 'join', 'id': id, 'hostKey': signer.publicKey});
+    expect((await v.next())['code'], 'offline');
   });
 
   test('limita las sesiones simultáneas por IP en un mismo host', () async {

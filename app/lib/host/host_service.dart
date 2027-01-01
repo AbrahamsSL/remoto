@@ -12,7 +12,7 @@ import 'host_awake.dart';
 import 'host_session.dart';
 import 'input/injector.dart';
 
-enum HostStatus { off, connecting, online, noServer, replaced }
+enum HostStatus { off, connecting, online, noServer, replaced, rejected }
 
 class PendingRequest {
   PendingRequest(this.name, this._answer, {this.pairingCode});
@@ -164,7 +164,9 @@ class HostService extends ChangeNotifier {
   }
 
   void endRest(String key) {
-    if (_resting.remove(key) != null) notifyListeners();
+    final removedRest = _resting.remove(key) != null;
+    final removedGrace = _grace.remove(key) != null;
+    if (removedRest || removedGrace) notifyListeners();
   }
 
   bool _isResting(HostSession s) => resting.any((r) => r.key == s.viewerKey);
@@ -289,6 +291,10 @@ class HostService extends ChangeNotifier {
           _setStatus(HostStatus.replaced);
           return;
         }
+        if (s.closeCode == 4002) {
+          _setStatus(HostStatus.rejected);
+          return;
+        }
       } catch (e) {
         debugPrint('Servidor no disponible: $e');
       }
@@ -321,9 +327,13 @@ class HostService extends ChangeNotifier {
     if (pending != null) return false;
     final active = _active;
     if (active != null) {
-      // Quien vuelve tras un corte reemplaza su propia sesión anterior, o una
-      // sesión que ya está cayendo (incluso si entró con ID y clave).
-      if (active.connected && !active.dropping && !session.sameDevice(active)) {
+      // Quien vuelve tras un corte reemplaza su propia sesión anterior.
+      // Para ID y clave (sin viewerKey), solo se permite reemplazar si la
+      // sesión saliente ya está cayendo y ambas son de ID y clave.
+      final bothLegacy = active.viewerKey == null && session.viewerKey == null;
+      if (active.connected &&
+          !session.sameDevice(active) &&
+          !(active.dropping && bothLegacy)) {
         return false;
       }
       await active.close(reason: 'replaced');

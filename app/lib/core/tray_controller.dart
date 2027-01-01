@@ -99,6 +99,7 @@ class TrayController {
         HostStatus.connecting => 'Conectando…',
         HostStatus.noServer => 'Falta configurar el servidor',
         HostStatus.replaced => 'Sesión reemplazada',
+        HostStatus.rejected => 'Registro rechazado',
         HostStatus.off => 'Desactivado',
       };
       return TrayState(tooltip: 'Remoto — $detail', hasViewer: false);

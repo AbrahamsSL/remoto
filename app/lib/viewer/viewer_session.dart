@@ -112,8 +112,9 @@ class ViewerSession extends ChangeNotifier {
   final _localCandidates = <RTCIceCandidate>[];
   bool _remoteSet = false, _offerSent = false, _disposed = false;
   bool _remoteManualClose = false;
+  bool _peerSupportsPing = false;
   Timer? _timeout, _dropTimer, _pingTimer;
-  DateTime? _lastActivity;
+  final _lastPongWatch = Stopwatch();
 
   static const errors = {
     'offline':
@@ -171,7 +172,11 @@ class ViewerSession extends ChangeNotifier {
       _timeout = Timer(const Duration(seconds: 30), () {
         _end('El otro equipo no respondió a tiempo.', retry: true);
       });
-      s.send({'t': 'join', 'id': deviceId});
+      s.send({
+        't': 'join',
+        'id': deviceId,
+        if (device.hostKey != null) 'hostKey': device.hostKey,
+      });
       await for (final m in s.messages) {
         await _onMessage(m);
       }
@@ -197,7 +202,7 @@ class ViewerSession extends ChangeNotifier {
       case 'error':
         _end(
           errors[m['code']] ?? 'El servidor rechazó la conexión.',
-          retry: m['code'] == 'offline',
+          retry: m['code'] == 'offline' || m['code'] == 'busy',
         );
       case 'end':
         if (phase != ViewerPhase.connected) {
@@ -435,12 +440,23 @@ class ViewerSession extends ChangeNotifier {
   }
 
   void _onControl(Json m) {
-    _lastActivity = DateTime.now();
+    if (_peerSupportsPing) {
+      _lastPongWatch
+        ..reset()
+        ..start();
+    }
     switch (m['t']) {
       case 'ping':
+        _peerSupportsPing = true;
+        _lastPongWatch
+          ..reset()
+          ..start();
         send({'t': 'pong', if (m['id'] != null) 'id': m['id']});
       case 'pong':
-        break;
+        _peerSupportsPing = true;
+        _lastPongWatch
+          ..reset()
+          ..start();
       case 'bye' when m['reason'] == 'manual':
         _remoteManualClose = true;
       case 'info':
@@ -455,12 +471,10 @@ class ViewerSession extends ChangeNotifier {
 
   void _startHeartbeat() {
     _pingTimer?.cancel();
-    _lastActivity = DateTime.now();
     _pingTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       if (phase != ViewerPhase.connected || _disposed) return;
-      final last = _lastActivity;
-      if (last != null &&
-          DateTime.now().difference(last) > const Duration(seconds: 15)) {
+      if (_peerSupportsPing &&
+          _lastPongWatch.elapsed > const Duration(seconds: 15)) {
         _end('La conexión dejó de responder.', retry: true);
         return;
       }

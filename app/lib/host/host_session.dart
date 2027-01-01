@@ -74,8 +74,11 @@ class HostSession {
   bool _answered = false;
   bool _committed = false;
   Timer? _timeout, _dropTimer, _pingTimer;
-  DateTime? _lastActivity;
+  bool _peerSupportsPing = false;
+  final _lastPongWatch = Stopwatch();
   String _closeReason = 'drop';
+
+  static const _graceReasons = {'drop', 'failed', 'timeout', 'replaced'};
   RTCPeerConnection? _pc;
   RTCDataChannel? _channel;
   RTCRtpSender? _sender;
@@ -319,7 +322,9 @@ class HostSession {
     final share = await injector.openScreens(cancelled: closed);
     if (_closed.isCompleted) return share.close();
     _share = share;
-    share.ended?.then((_) => close()).ignore();
+    share.ended
+        ?.then((_) => close(manual: true, reason: 'capture_ended'))
+        .ignore();
     if (share.monitors.isEmpty) {
       throw const CaptureException('No se encontró ninguna pantalla.');
     }
@@ -402,12 +407,12 @@ class HostSession {
   void _startHeartbeat() {
     if (_channel?.state != RTCDataChannelState.RTCDataChannelOpen) return;
     _pingTimer?.cancel();
-    _lastActivity = DateTime.now();
     _pingTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       if (_closed.isCompleted || !connected) return;
-      final last = _lastActivity;
-      if (last != null &&
-          DateTime.now().difference(last) > const Duration(seconds: 15)) {
+      // Solo aplica corte por silencio si el otro extremo demostró soportar
+      // ping/pong (evita cortar sesiones con versiones anteriores).
+      if (_peerSupportsPing &&
+          _lastPongWatch.elapsed > const Duration(seconds: 15)) {
         unawaited(close(reason: 'timeout'));
         return;
       }
@@ -504,13 +509,24 @@ class HostSession {
 
   @visibleForTesting
   void onControl(Json m) {
-    _lastActivity = DateTime.now();
+    if (_peerSupportsPing) {
+      _lastPongWatch
+        ..reset()
+        ..start();
+    }
     if (leaving) return;
     switch (m['t']) {
       case 'ping':
+        _peerSupportsPing = true;
+        _lastPongWatch
+          ..reset()
+          ..start();
         _send({'t': 'pong', if (m['id'] != null) 'id': m['id']});
       case 'pong':
-        break;
+        _peerSupportsPing = true;
+        _lastPongWatch
+          ..reset()
+          ..start();
       case 'leave':
         unawaited(_onLeave(m['mode']));
       case 'monitor':
@@ -578,12 +594,14 @@ class HostSession {
     _stopHeartbeat();
     _input?.releaseAll();
     if (hadConnected) {
-      service.recordDisconnect(
-        viewerName,
-        manualDisconnect ? 'manual' : _closeReason,
-      );
+      final finalReason = manualDisconnect ? 'manual' : _closeReason;
+      service.recordDisconnect(viewerName, finalReason);
       final key = viewerKey;
-      if (key != null && !manualDisconnect && !leaving && stillAllowed) {
+      if (key != null &&
+          !manualDisconnect &&
+          !leaving &&
+          stillAllowed &&
+          _graceReasons.contains(_closeReason)) {
         service.grantGrace(key);
       }
     }

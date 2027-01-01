@@ -87,19 +87,10 @@ void main() {
     await expectLater(open(), fails(PortalError.failed));
   });
 
-  test('error transitorio o sin respuesta conserva el permiso guardado', () async {
+  test('error transitorio del escritorio conserva el permiso guardado', () async {
     tokens.token = 'permiso-guardado';
     portal.answer = 2;
     await expectLater(open(), fails(PortalError.failed));
-    expect(tokens.token, 'permiso-guardado');
-
-    portal.answer = null;
-    final s = PortalSession.start(
-      bus,
-      tokens,
-      timeout: const Duration(milliseconds: 250),
-    );
-    await expectLater(s.ready, fails(PortalError.denied));
     expect(tokens.token, 'permiso-guardado');
   });
 

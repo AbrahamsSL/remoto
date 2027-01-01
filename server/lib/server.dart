@@ -127,6 +127,7 @@ class _Conn {
   String? hostId;
   String? hostKey;
   String? hostSecretHash;
+  bool registering = false;
   final sessions = <String, _Session>{};
 
   bool _closed = false;
@@ -153,7 +154,7 @@ class RemotoServer {
   final ServerConfig config;
   final HttpServer _http;
   final _hosts = <String, _Conn>{};
-  final _knownHostKeys = <String, String>{};
+  final _hostsByKey = <String, _Conn>{};
   final _connsByIp = <String, int>{};
   final _joins = <String, List<DateTime>>{};
   final _open = <_Conn>{};
@@ -301,7 +302,8 @@ class RemotoServer {
           when secret.length >= 32 && secret.length <= 128:
         _registerHost(c, secret);
       case {'t': 'join', 'id': final String id}:
-        _join(c, id);
+        final hostKey = m['hostKey'];
+        _join(c, id, hostKey: hostKey is String ? hostKey : null);
       case {'t': 'signal', 'sid': final String sid, 'data': final Map data}:
         final s = c.sessions[sid];
         if (s == null) return;
@@ -319,34 +321,42 @@ class RemotoServer {
     String pub,
     String sig,
   ) async {
-    if (c.hostId != null) return;
+    if (c.hostId != null || c.hostKey != null || c.registering) return;
+    c.registering = true;
     final ok = await verifySignature(
       pub,
       hostRegisterTranscript(id, c.nonce),
       sig,
     );
-    if (!ok || c._closed) {
-      c.send({'t': 'error', 'code': 'signature'});
-      c.close(4002, 'signature');
+    c.registering = false;
+    if (!ok || c._closed || !_open.contains(c) || c.hostId != null || c.hostKey != null) {
+      if (!c._closed && _open.contains(c)) {
+        c.send({'t': 'error', 'code': 'signature'});
+        c.close(4002, 'signature');
+      }
       return;
     }
-    final old = _hosts[id];
-    final knownKey = _knownHostKeys[id];
-    if ((old != null && old.hostKey != pub) ||
-        (knownKey != null && knownKey != pub)) {
-      c.send({'t': 'error', 'code': 'id_taken'});
-      c.close(4002, 'id_taken');
-      return;
-    }
-    if (old == null && _hosts.length >= config.maxHosts) {
+    final oldByKey = _hostsByKey[pub];
+    final oldById = _hosts[id];
+    final idTakenByOther = oldById != null && oldById.hostKey != pub;
+    // Si el ID está libre o pertenece a esta misma llave, reclamarlo también;
+    // si otro lo ocupó, igualmente registrar por llave pública para que todos
+    // los dispositivos emparejados puedan conectar sin interrupción.
+    if (oldByKey == null && _hostsByKey.length >= config.maxHosts) {
       c.send({'t': 'error', 'code': 'busy'});
       return;
     }
-    _hosts[id] = c;
-    _knownHostKeys[id] = pub;
-    c.hostId = id;
+    _hostsByKey[pub] = c;
     c.hostKey = pub;
-    if (old != null) old.close(4001, 'replaced');
+    if (!idTakenByOther) {
+      _hosts[id] = c;
+      c.hostId = id;
+    }
+    if (oldByKey != null && !identical(oldByKey, c)) {
+      oldByKey.close(4001, 'replaced');
+    } else if (!idTakenByOther && oldById != null && !identical(oldById, c)) {
+      oldById.close(4001, 'replaced');
+    }
     c.send({'t': 'registered', 'id': id});
     if (config.hasTurn) {
       c.send({'t': 'ice', 'servers': config.iceServers(DateTime.now())});
@@ -354,16 +364,15 @@ class RemotoServer {
   }
 
   void _registerHost(_Conn c, String secret) {
-    if (c.hostId != null) return;
+    if (c.hostId != null || c.hostKey != null || c.registering) return;
     final id = deviceIdFromSecret(secret);
     final secretHash = sha256.convert(utf8.encode(secret)).toString();
     final old = _hosts[id];
     // Impide desplazar un host legítimo probando otro secreto que colisione
-    // en los 9 dígitos del ID, o sobre un ID ya vinculado a una llave Ed25519.
-    if (_knownHostKeys.containsKey(id) ||
-        (old != null &&
-            (old.hostSecretHash == null ||
-                !sameMac(old.hostSecretHash!, secretHash)))) {
+    // en los 9 dígitos del ID, o sobre un ID ya registrado con llave Ed25519.
+    if (old != null &&
+        (old.hostSecretHash == null ||
+            !sameMac(old.hostSecretHash!, secretHash))) {
       c.send({'t': 'error', 'code': 'id_taken'});
       c.close(4002, 'id_taken');
       return;
@@ -385,7 +394,7 @@ class RemotoServer {
     }
   }
 
-  void _join(_Conn c, String id) {
+  void _join(_Conn c, String id, {String? hostKey}) {
     final now = DateTime.now();
     final recent = _joins.putIfAbsent(c.ip, () => [])
       ..removeWhere((t) => now.difference(t) > const Duration(minutes: 1));
@@ -394,7 +403,7 @@ class RemotoServer {
       return;
     }
     recent.add(now);
-    final host = _hosts[id];
+    final host = (hostKey != null ? _hostsByKey[hostKey] : null) ?? _hosts[id];
     if (host == null) {
       c.send({'t': 'error', 'code': 'offline'});
       return;
@@ -412,7 +421,10 @@ class RemotoServer {
     c.sessions[s.id] = s;
     c.send({'t': 'joined', 'sid': s.id});
     if (config.hasTurn) {
-      c.send({'t': 'ice', 'servers': config.iceServers(DateTime.now())});
+      final freshIce = {'t': 'ice', 'servers': config.iceServers(now)};
+      c.send(freshIce);
+      // Renueva también las credenciales TURN del host antes de `peer`.
+      host.send(freshIce);
     }
     host.send({'t': 'peer', 'sid': s.id});
   }
@@ -427,7 +439,12 @@ class RemotoServer {
   void _drop(_Conn c) {
     if (!_open.remove(c)) return;
     _releaseIp(c.ip);
-    if (identical(_hosts[c.hostId], c)) _hosts.remove(c.hostId);
+    if (c.hostId != null && identical(_hosts[c.hostId], c)) {
+      _hosts.remove(c.hostId);
+    }
+    if (c.hostKey != null && identical(_hostsByKey[c.hostKey], c)) {
+      _hostsByKey.remove(c.hostKey);
+    }
     for (final s in c.sessions.values.toList()) {
       _end(s, c);
     }

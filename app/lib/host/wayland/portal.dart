@@ -207,9 +207,7 @@ class PortalSession {
   }
 
   static bool _shouldClearToken(Object e) =>
-      e is PortalException &&
-      e.error == PortalError.denied &&
-      e.detail != 'sin respuesta';
+      e is PortalException && e.error == PortalError.denied;
 
   Future<Map<String, DBusValue>> _askPermission(
     DBusObjectPath session,

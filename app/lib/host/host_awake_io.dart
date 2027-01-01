@@ -48,13 +48,14 @@ class _PlatformHostAwake implements HostAwake {
 
   Future<void> _startLinuxInhibit(int gen) async {
     try {
+      // `cat` termina al cerrarse stdin si Remoto cae o muere, evitando dejar
+      // el inhibidor huérfano. `--what=idle` no bloquea suspensión manual.
       final proc = await Process.start('systemd-inhibit', const [
-        '--what=idle:sleep',
+        '--what=idle',
         '--who=Remoto',
         '--why=Sesión remota activa',
         '--mode=block',
-        'sleep',
-        'infinity',
+        'cat',
       ]);
       if (!_active || gen != _generation) {
         proc.kill();
