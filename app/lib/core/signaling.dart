@@ -3,6 +3,8 @@ import 'dart:convert';
 
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import 'web_socket.dart';
+
 typedef Json = Map<String, dynamic>;
 
 /// Una conexión al servidor de encuentro. No se reconecta sola: eso lo decide
@@ -21,8 +23,11 @@ class Signaling {
   static Future<Signaling> connect(
     String url, {
     Duration timeout = const Duration(seconds: 10),
+    // Tras suspender el equipo o cambiar de red, la conexión puede quedar muerta
+    // sin aviso: se vería "Listo" y nadie podría entrar.
+    Duration pingInterval = const Duration(seconds: 20),
   }) async {
-    final channel = WebSocketChannel.connect(Uri.parse(url));
+    final channel = openWebSocket(Uri.parse(url), pingInterval: pingInterval);
     final messages = StreamController<Json>();
     final ice = Completer<List<Json>>();
     channel.stream.listen(
