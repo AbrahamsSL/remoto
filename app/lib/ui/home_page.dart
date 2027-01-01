@@ -193,6 +193,32 @@ class _ConnectCardState extends State<_ConnectCard> {
     if (device != null && mounted) _open(device);
   }
 
+  Future<void> _forget(SavedDevice d) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('¿Olvidar ${d.name}?'),
+        content: Text(
+          d.hostKey == null
+              ? 'Para volver a entrar tendrás que escribir su ID y su clave.'
+              : 'Para volver a entrar tendrás que emparejarlo de nuevo, frente a '
+                    'ese equipo.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Olvidar'),
+          ),
+        ],
+      ),
+    );
+    if (ok ?? false) await widget.settings.removeDevice(d.id);
+  }
+
   void _open(SavedDevice device, {bool remember = false}) {
     final server = device.server ?? widget.settings.serverUrl;
     if (server.isEmpty) {
@@ -234,7 +260,7 @@ class _ConnectCardState extends State<_ConnectCard> {
             onTap: () => _open(d),
             trailing: IconButton(
               tooltip: 'Olvidar ${d.name}',
-              onPressed: () => widget.settings.removeDevice(d.id),
+              onPressed: () => _forget(d),
               icon: const Icon(Icons.delete_outline),
             ),
           ),
