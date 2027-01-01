@@ -4,6 +4,8 @@ Script independiente para medir CPU, memoria (RSS) y tráfico de red de Remoto
 al comparar modos de calidad (por ejemplo, 'alta' / 'automatica' vs 'ahorro').
 
 Solo usa la biblioteca estándar de Python 3 (Linux /proc). No modifica la app.
+Nota: /proc/net/dev contabiliza el tráfico total de la interfaz elegida
+(incluyendo otros programas que usen esa misma interfaz).
 """
 
 import argparse
@@ -87,11 +89,12 @@ def cmd_medir(args: argparse.Namespace) -> None:
 
     print(
         f"Midiendo PID={pid} ({args.etiqueta}) durante {duracion}s "
-        f"en interfaz '{interfaz}'..."
+        f"en interfaz '{interfaz}' (incluye tráfico de otros programas en esa interfaz)..."
     )
 
+    t_inicio = time.monotonic()
+    t_prev = t_inicio
     cpu_prev = leer_cpu_proceso_seg(pid)
-    t_prev = time.monotonic()
     rx_ini, tx_ini = leer_red_bytes(interfaz)
 
     muestras_cpu: list[float] = []
@@ -104,8 +107,12 @@ def cmd_medir(args: argparse.Namespace) -> None:
             cpu_now = leer_cpu_proceso_seg(pid)
             rss_now = leer_rss_mb(pid)
         except OSError:
-            print(f"[AVISO] El proceso {pid} terminó en el segundo {i + 1}.")
-            break
+            print(
+                f"[ERROR] El proceso {pid} terminó en el segundo {i + 1}. "
+                "Medición descartada; no se guardó en el CSV.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         dt = max(1e-6, t_now - t_prev)
         cpu_pct = ((cpu_now - cpu_prev) / dt) * 100.0
         muestras_cpu.append(max(0.0, cpu_pct))
@@ -113,16 +120,17 @@ def cmd_medir(args: argparse.Namespace) -> None:
         cpu_prev = cpu_now
         t_prev = t_now
 
+    t_fin = time.monotonic()
+    segundos_reales = max(1e-6, t_fin - t_inicio)
     rx_fin, tx_fin = leer_red_bytes(interfaz)
-    segundos_reales = max(1, len(muestras_cpu))
     rx_bytes = max(0, rx_fin - rx_ini)
     tx_bytes = max(0, tx_fin - tx_ini)
     total_bytes = rx_bytes + tx_bytes
 
-    cpu_prom = sum(muestras_cpu) / segundos_reales if muestras_cpu else 0.0
-    cpu_max = max(muestras_cpu) if muestras_cpu else 0.0
-    rss_prom = sum(muestras_rss) / segundos_reales if muestras_rss else 0.0
-    rss_max = max(muestras_rss) if muestras_rss else 0.0
+    cpu_prom = sum(muestras_cpu) / len(muestras_cpu)
+    cpu_max = max(muestras_cpu)
+    rss_prom = sum(muestras_rss) / len(muestras_rss)
+    rss_max = max(muestras_rss)
     tx_kbps = (tx_bytes * 8.0) / (segundos_reales * 1000.0)
     rx_kbps = (rx_bytes * 8.0) / (segundos_reales * 1000.0)
     total_mb = total_bytes / (1024.0 * 1024.0)
@@ -132,7 +140,7 @@ def cmd_medir(args: argparse.Namespace) -> None:
         "etiqueta": args.etiqueta,
         "pid": pid,
         "interfaz": interfaz,
-        "segundos": segundos_reales,
+        "segundos": round(segundos_reales, 2),
         "cpu_prom_pct": round(cpu_prom, 2),
         "cpu_max_pct": round(cpu_max, 2),
         "rss_prom_mb": round(rss_prom, 2),
@@ -151,10 +159,16 @@ def cmd_medir(args: argparse.Namespace) -> None:
         writer.writerow(fila)
 
     print("\n=== Resumen de medición ===")
-    print(f"Etiqueta     : {fila['etiqueta']} ({fila['segundos']} s)")
+    print(f"Etiqueta     : {fila['etiqueta']} ({fila['segundos']} s reales)")
     print(f"CPU          : {fila['cpu_prom_pct']}% prom · {fila['cpu_max_pct']}% pico")
     print(f"Memoria RSS  : {fila['rss_prom_mb']} MB prom · {fila['rss_max_mb']} MB pico")
     print(f"Red ({interfaz}): TX {fila['tx_kbps']} kbps · RX {fila['rx_kbps']} kbps · Total {fila['total_mb']} MB")
+    if (tx_kbps + rx_kbps) < 50.0:
+        print(
+            f"[AVISO] Tráfico muy bajo en '{interfaz}' ({tx_kbps + rx_kbps:.1f} kbps). "
+            "Si ambos equipos están en la misma red local, WebRTC puede estar usando "
+            "Wi-Fi/Ethernet en lugar de tailscale0; prueba pasar --interfaz <nombre>."
+        )
     print(f"Guardado en  : {salida}")
 
 

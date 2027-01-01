@@ -2,3 +2,4 @@
 build/
 .env
 server/remoto-server*
+mediciones_calidad.csv
