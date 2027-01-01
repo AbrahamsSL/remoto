@@ -23,6 +23,12 @@ class Autostart {
       await _channel.invokeMethod<void>('setEnabled', enabled);
     }
   }
+
+  /// Si está activado, lo apunta a este ejecutable: al descomprimir una versión
+  /// nueva en otra carpeta seguiría abriendo la anterior, o nada.
+  static Future<void> refresh() async {
+    if (await isEnabled()) await setEnabled(true);
+  }
 }
 
 /// Implementación XDG Autostart para Linux (`~/.config/autostart/`).
@@ -45,7 +51,25 @@ class LinuxAutostart {
 
   File get desktopFile => File('$_dir/$desktopFileName');
 
-  Future<bool> isEnabled() => desktopFile.exists();
+  Future<bool> isEnabled() async {
+    final file = desktopFile;
+    if (!await file.exists()) return false;
+    // Así lo desactivan los ajustes de algunos escritorios, sin borrarlo.
+    return !RegExp(
+      r'^Hidden\s*=\s*true\s*$',
+      multiLine: true,
+    ).hasMatch(await file.readAsString());
+  }
+
+  /// Entre comillas se escapan estos signos; el archivo vuelve a interpretar las
+  /// barras, y `%` inicia un código de campo.
+  static String _quote(String path) {
+    final quoted = path.replaceAllMapped(
+      RegExp(r'["`$\\]'),
+      (m) => '\\${m[0]}',
+    );
+    return '"${quoted.replaceAll(r'\', r'\\').replaceAll('%', '%%')}"';
+  }
 
   Future<void> setEnabled(bool enabled) async {
     final file = desktopFile;
@@ -54,14 +78,13 @@ class LinuxAutostart {
       return;
     }
     await file.parent.create(recursive: true);
-    final escapedExec = _executable.replaceAll('"', r'\"');
     final content =
         '''[Desktop Entry]
 Type=Application
 Version=1.0
 Name=Remoto
 Comment=Control remoto entre tus equipos
-Exec="$escapedExec"
+Exec=${_quote(_executable)}
 Terminal=false
 X-GNOME-Autostart-enabled=true
 ''';

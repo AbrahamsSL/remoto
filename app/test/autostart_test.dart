@@ -37,4 +37,31 @@ void main() {
       expect(await autostart.isEnabled(), isFalse);
     },
   );
+
+  Future<LinuxAutostart> enabled(String executable) async {
+    final temp = await Directory.systemTemp.createTemp('remoto_autostart_');
+    addTearDown(() => temp.delete(recursive: true));
+    final a = LinuxAutostart(
+      autostartDir: temp.path,
+      executablePath: executable,
+    );
+    await a.setEnabled(true);
+    return a;
+  }
+
+  test('escapa los signos especiales de la ruta', () async {
+    final a = await enabled(r'/home/a b/100% $x "y" `z` \w/remoto');
+    expect(
+      await a.desktopFile.readAsLines(),
+      contains(r'Exec="/home/a b/100%% \\$x \\"y\\" \\`z\\` \\\\w/remoto"'),
+    );
+  });
+
+  test('respeta que el escritorio lo haya desactivado', () async {
+    final a = await enabled('/opt/remoto');
+    await a.desktopFile.writeAsString('Hidden=true\n', mode: FileMode.append);
+    expect(await a.isEnabled(), isFalse);
+    await a.setEnabled(true);
+    expect(await a.isEnabled(), isTrue);
+  });
 }

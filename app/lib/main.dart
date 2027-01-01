@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'core/autostart.dart';
 import 'core/settings.dart';
 import 'core/tray_controller.dart';
 import 'core/tray_platform.dart';
@@ -14,6 +15,11 @@ TrayController? _trayController;
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await _start();
+  if (kReleaseMode) {
+    Autostart.refresh().catchError((Object e) {
+      debugPrint('Arranque automático: $e');
+    }).ignore();
+  }
 }
 
 Future<void> _start() async {
