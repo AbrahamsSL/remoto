@@ -102,4 +102,50 @@ void main() {
     if (await v2.isEnabled()) await v2.setEnabled(true);
     expect(await v2.desktopFile.readAsString(), contains('/opt/remoto-v1/remoto'));
   });
+
+  test('interpreta X-GNOME-Autostart-enabled ausente, en true y en false',
+      () async {
+    final temp = await Directory.systemTemp.createTemp('remoto_autostart_');
+    addTearDown(() => temp.delete(recursive: true));
+
+    final v1 = LinuxAutostart(
+      autostartDir: temp.path,
+      executablePath: '/opt/remoto-v1/remoto',
+    );
+    final v2 = LinuxAutostart(
+      autostartDir: temp.path,
+      executablePath: '/opt/remoto-v2/remoto',
+    );
+
+    // Clave ausente: un .desktop sin Hidden ni X-GNOME-Autostart-enabled cuenta como activo.
+    await v1.desktopFile.writeAsString(
+      '[Desktop Entry]\nType=Application\nName=Remoto\nExec="/opt/remoto-v1/remoto"\n',
+    );
+    expect(await v1.isEnabled(), isTrue);
+
+    // Clave en true: activo.
+    await v1.setEnabled(true);
+    expect(await v1.isEnabled(), isTrue);
+
+    // Clave en false: desactivado; abrir una versión nueva no debe reactivarlo.
+    final disabled = (await v1.desktopFile.readAsString()).replaceFirst(
+      'X-GNOME-Autostart-enabled=true',
+      'X-GNOME-Autostart-enabled=false',
+    );
+    await v1.desktopFile.writeAsString(disabled);
+    expect(await v2.isEnabled(), isFalse);
+    if (await v2.isEnabled()) await v2.setEnabled(true);
+    expect(
+      await v2.desktopFile.readAsString(),
+      contains('/opt/remoto-v1/remoto'),
+    );
+
+    // Activarlo explícitamente desde la app vuelve a habilitarlo y apunta a v2.
+    await v2.setEnabled(true);
+    expect(await v2.isEnabled(), isTrue);
+    expect(
+      await v2.desktopFile.readAsString(),
+      contains('/opt/remoto-v2/remoto'),
+    );
+  });
 }

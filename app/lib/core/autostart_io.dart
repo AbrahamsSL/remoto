@@ -54,11 +54,19 @@ class LinuxAutostart {
   Future<bool> isEnabled() async {
     final file = desktopFile;
     if (!await file.exists()) return false;
-    // Así lo desactivan los ajustes de algunos escritorios, sin borrarlo.
-    return !RegExp(
-      r'^Hidden\s*=\s*true\s*$',
+    final content = await file.readAsString();
+    // Así lo desactivan los ajustes de distintos escritorios, sin borrarlo.
+    final hidden = RegExp(
+      r'^\s*Hidden\s*=\s*true\s*$',
       multiLine: true,
-    ).hasMatch(await file.readAsString());
+      caseSensitive: false,
+    ).hasMatch(content);
+    final gnomeDisabled = RegExp(
+      r'^\s*X-GNOME-Autostart-enabled\s*=\s*false\s*$',
+      multiLine: true,
+      caseSensitive: false,
+    ).hasMatch(content);
+    return !hidden && !gnomeDisabled;
   }
 
   /// Entre comillas se escapan estos signos; el archivo vuelve a interpretar las
