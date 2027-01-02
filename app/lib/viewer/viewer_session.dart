@@ -544,6 +544,9 @@ class ViewerSession extends ChangeNotifier {
 
   void _end(String message, {bool retry = false}) {
     if (phase == ViewerPhase.ended || _disposed) return;
+    if (retry && wasConnected) {
+      send({'t': 'bye', 'reason': 'drop'});
+    }
     _finishLeave(false);
     phase = ViewerPhase.ended;
     error = message;

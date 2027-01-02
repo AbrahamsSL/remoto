@@ -378,7 +378,8 @@ class _ShareCard extends StatelessWidget {
             ],
           ),
         ),
-        if (host.status == HostStatus.replaced)
+        if (host.status == HostStatus.replaced ||
+            host.status == HostStatus.rejected)
           Align(
             alignment: Alignment.centerLeft,
             child: TextButton(

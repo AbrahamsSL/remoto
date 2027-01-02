@@ -477,6 +477,13 @@ void main() {
       await s4.close(reason: 'channel_closed');
       expect(host.willAsk(probe), isTrue, reason: 'channel_closed sin gracia');
 
+      // Aviso explícito `bye: drop` del visor sí otorga gracia de 2 min.
+      final s4b = await connected();
+      s4b.onControl({'t': 'bye', 'reason': 'drop'});
+      await until(() => host.connectedTo == null);
+      expect(host.willAsk(probe), isFalse, reason: 'bye: drop otorga gracia');
+      host.endRest(key.publicKey);
+
       // Terminar reposo también borra cualquier gracia vigente.
       final s5 = await connected();
       await s5.close(reason: 'drop');

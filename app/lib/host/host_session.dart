@@ -532,6 +532,8 @@ class HostSession {
         _lastPongWatch
           ..reset()
           ..start();
+      case 'bye' when m['reason'] == 'drop':
+        unawaited(close(reason: 'drop'));
       case 'leave':
         unawaited(_onLeave(m['mode']));
       case 'monitor':
