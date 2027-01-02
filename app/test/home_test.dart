@@ -70,4 +70,32 @@ void main() {
     expect(find.text('PC Casa'), findsOneWidget);
     expect(find.text('PC Oficina'), findsNothing);
   });
+
+  testWidgets('registro de conexiones muestra desconexiones y permite limpiar', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({'hosting': true});
+    final settings = await Settings.load(store: FakeStore());
+    final host = HostService(settings, injector: FakeInjector());
+    addTearDown(host.dispose);
+    host.recordDisconnect('Celular', 'drop');
+    host.recordDisconnect('Tablet', 'manual');
+
+    await tester.pumpWidget(RemotoApp(settings: settings, host: host));
+    await tester.pumpAndSettle();
+
+    final btn = find.text('Registro de conexiones (2)');
+    expect(btn, findsOneWidget);
+    await tester.ensureVisible(btn);
+    await tester.tap(btn);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Corte de red'), findsOneWidget);
+    expect(find.text('Desconectado desde este equipo'), findsOneWidget);
+
+    await tester.tap(find.text('Limpiar'));
+    await tester.pumpAndSettle();
+    expect(host.disconnectLog, isEmpty);
+    expect(find.textContaining('Registro de conexiones'), findsNothing);
+  });
 }

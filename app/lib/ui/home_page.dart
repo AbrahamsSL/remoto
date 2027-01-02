@@ -513,6 +513,17 @@ class _ShareCard extends StatelessWidget {
                   'KWallet): las llaves quedan sin cifrar en tu carpeta de '
                   'usuario.',
             ),
+          if (host.disconnectLog.isNotEmpty)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () => _openDisconnectLog(context, host),
+                icon: const Icon(Icons.history, size: 18),
+                label: Text(
+                  'Registro de conexiones (${host.disconnectLog.length})',
+                ),
+              ),
+            ),
         ],
       ],
     );
@@ -586,7 +597,12 @@ class _PermissionNoticeState extends State<_PermissionNotice> {
   @override
   void initState() {
     super.initState();
-    _lifecycle = AppLifecycleListener(onResume: _check);
+    _lifecycle = AppLifecycleListener(
+      onResume: () {
+        widget.host.wakeUp();
+        unawaited(_check());
+      },
+    );
     unawaited(_check());
   }
 
@@ -686,6 +702,83 @@ void _openSettings(BuildContext context, Settings settings) {
     showDialog<void>(
       context: context,
       builder: (_) => _SettingsDialog(settings: settings),
+    ),
+  );
+}
+
+String _reasonLabel(String reason) => switch (reason) {
+  'drop' => 'Corte de red',
+  'manual' => 'Desconectado desde este equipo',
+  'timeout' => 'Sin respuesta (latido)',
+  'failed' => 'Fallo del enlace WebRTC',
+  'capture_ended' => 'Se dejó de compartir pantalla',
+  'revoked' => 'Acceso revocado',
+  'replaced' => 'Reemplazada por reconexión',
+  'channel_closed' => 'El otro equipo cerró el canal',
+  _ => reason,
+};
+
+void _openDisconnectLog(BuildContext context, HostService host) {
+  unawaited(
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Registro de conexiones'),
+        content: SizedBox(
+          width: 420,
+          child: host.disconnectLog.isEmpty
+              ? const Text('Sin desconexiones registradas.')
+              : ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 320),
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final e in host.disconnectLog.reversed)
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(
+                            e.viewer.isEmpty ? 'Dispositivo' : e.viewer,
+                          ),
+                          subtitle: Text(_reasonLabel(e.reason)),
+                          trailing: Text(_time(e.at)),
+                        ),
+                    ],
+                  ),
+                ),
+        ),
+        actions: [
+          if (host.disconnectLog.isNotEmpty) ...[
+            TextButton(
+              onPressed: () {
+                final text = [
+                  for (final e in host.disconnectLog.reversed)
+                    '${_date(e.at)} ${_time(e.at)} | ${e.viewer} | '
+                        '${_reasonLabel(e.reason)} (${e.reason})',
+                ].join('\n');
+                Clipboard.setData(ClipboardData(text: text)).ignore();
+                ScaffoldMessenger.of(context)
+                  ..clearSnackBars()
+                  ..showSnackBar(
+                    const SnackBar(content: Text('Registro copiado')),
+                  );
+              },
+              child: const Text('Copiar'),
+            ),
+            TextButton(
+              onPressed: () {
+                host.clearDisconnectLog();
+                Navigator.pop(context);
+              },
+              child: const Text('Limpiar'),
+            ),
+          ],
+          FilledButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cerrar'),
+          ),
+        ],
+      ),
     ),
   );
 }

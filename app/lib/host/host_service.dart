@@ -72,6 +72,7 @@ class HostService extends ChangeNotifier {
   String? get connectedTo => _active?.viewerName;
 
   Signaling? _signaling;
+  Completer<void>? _retryWake;
   final _sessions = <String, HostSession>{};
   String? _runningWith;
   int _run = 0;
@@ -93,6 +94,7 @@ class HostService extends ChangeNotifier {
     if (wanted == _runningWith) return;
     _runningWith = wanted;
     _run++;
+    _wakePendingRetry();
     _signaling?.close();
     _endAll();
     if (wanted == null) {
@@ -137,6 +139,22 @@ class HostService extends ChangeNotifier {
   void recordDisconnect(String viewer, String reason) {
     _disconnectLog.add((at: now(), viewer: viewer, reason: reason));
     if (_disconnectLog.length > 30) _disconnectLog.removeAt(0);
+    notifyListeners();
+  }
+
+  void clearDisconnectLog() {
+    if (_disconnectLog.isEmpty) return;
+    _disconnectLog.clear();
+    notifyListeners();
+  }
+
+  /// Reintenta de inmediato si estaba esperando backoff tras un fallo de red o
+  /// suspensión, sin interrumpir conexiones ya establecidas.
+  void wakeUp() => _wakePendingRetry();
+
+  void _wakePendingRetry() {
+    final wake = _retryWake;
+    if (wake != null && !wake.isCompleted) wake.complete();
   }
 
   /// Reemplaza al reloj en las pruebas.
@@ -301,7 +319,13 @@ class HostService extends ChangeNotifier {
       if (run != _run) return;
       _setStatus(HostStatus.connecting);
       final wait = min(30, 1 << min(failures++, 5));
-      await Future<void>.delayed(Duration(seconds: wait));
+      final wake = _retryWake = Completer<void>();
+      final timer = Timer(Duration(seconds: wait), () {
+        if (!wake.isCompleted) wake.complete();
+      });
+      await wake.future;
+      timer.cancel();
+      if (identical(_retryWake, wake)) _retryWake = null;
     }
   }
 
@@ -408,6 +432,7 @@ class HostService extends ChangeNotifier {
   Future<void> _shutdown() async {
     settings.removeListener(_onSettings);
     _run++;
+    _wakePendingRetry();
     invite?.cancel();
     invite = null;
     pending?.answer(false);
@@ -424,6 +449,7 @@ class HostService extends ChangeNotifier {
   void dispose() {
     settings.removeListener(_onSettings);
     _run++;
+    _wakePendingRetry();
     invite?.cancel();
     invite = null;
     pending?.answer(false);
