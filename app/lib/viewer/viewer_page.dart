@@ -16,6 +16,7 @@ import 'login_form.dart';
 import 'reconnect.dart';
 import 'text_diff.dart';
 import 'touch_controller.dart';
+import 'view_layout.dart';
 import 'viewer_session.dart';
 
 class ViewerPage extends StatefulWidget {
@@ -68,7 +69,9 @@ class _ViewerPageState extends State<ViewerPage>
   Size _view = Size.zero;
   double _zoom = 1;
   Offset _pan = Offset.zero;
+  ViewFitMode _fitMode = ViewFitMode.contain;
   bool _barVisible = true, _keysVisible = false, _usingTouch = false;
+  bool _hardwareMouse = false, _hardwareKeyboard = false;
   bool _saved = false;
 
   bool _leaving = false;
@@ -195,27 +198,37 @@ class _ViewerPageState extends State<ViewerPage>
   @override
   Rect get videoRect {
     final v = _session.renderer.value;
-    final sideways = v.rotation % 180 != 0;
-    final w = sideways ? v.height : v.width;
-    final h = sideways ? v.width : v.height;
-    if (w <= 0 || h <= 0 || _view.isEmpty) return Rect.zero;
-    final fitted = applyBoxFit(BoxFit.contain, Size(w, h), _view).destination;
-    return Rect.fromCenter(
-      center: _view.center(_pan),
-      width: fitted.width * _zoom,
-      height: fitted.height * _zoom,
+    return computeVideoRect(
+      videoWidth: v.width,
+      videoHeight: v.height,
+      rotation: v.rotation,
+      viewport: _view,
+      fitMode: _fitMode,
+      zoom: _zoom,
+      pan: _pan,
     );
   }
 
   void _clampPan() {
-    final r = videoRect;
-    final mx = ((r.width - _view.width) / 2).clamp(0, double.infinity);
-    final my = ((r.height - _view.height) / 2).clamp(0, double.infinity);
-    _pan = Offset(
-      _pan.dx.clamp(-mx, mx).toDouble(),
-      _pan.dy.clamp(-my, my).toDouble(),
-    );
+    _pan = clampViewPan(videoRect: videoRect, viewport: _view, pan: _pan);
   }
+
+  void _setZoom(double next) => setState(() {
+    _zoom = next.clamp(minViewZoom, maxViewZoom).toDouble();
+    _clampPan();
+  });
+
+  void _setFitMode(ViewFitMode mode) => setState(() {
+    _fitMode = mode;
+    _pan = Offset.zero;
+    _clampPan();
+  });
+
+  void _resetView() => setState(() {
+    _fitMode = ViewFitMode.contain;
+    _zoom = 1;
+    _pan = Offset.zero;
+  });
 
   // ---- TouchTarget ----
 
@@ -277,7 +290,7 @@ class _ViewerPageState extends State<ViewerPage>
 
   @override
   void zoom(double factor, Offset focal, Offset pan) => setState(() {
-    final next = (_zoom * factor).clamp(1.0, 6.0);
+    final next = (_zoom * factor).clamp(minViewZoom, maxViewZoom).toDouble();
     final f = next / _zoom;
     final fromCenter = focal - _view.center(Offset.zero);
     _pan = fromCenter - (fromCenter - _pan) * f + pan;
@@ -297,7 +310,17 @@ class _ViewerPageState extends State<ViewerPage>
   }
 
   void _onMouse(PointerEvent e) {
-    if (_usingTouch) setState(() => _usingTouch = false);
+    final detectedNow =
+        e.kind == PointerDeviceKind.mouse && !_hardwareMouse;
+    if (_usingTouch || detectedNow) {
+      setState(() {
+        _usingTouch = false;
+        if (e.kind == PointerDeviceKind.mouse) _hardwareMouse = true;
+      });
+      if (detectedNow && _isMobile) {
+        _notify('Mouse físico detectado');
+      }
+    }
     final p = _remote(e.localPosition);
     if (p == null) return;
     moveTo(p);
@@ -333,6 +356,11 @@ class _ViewerPageState extends State<ViewerPage>
 
   KeyEventResult _onKey(FocusNode node, KeyEvent e) {
     if (_session.phase != ViewerPhase.connected) return KeyEventResult.ignored;
+    if (_isMobile && !_hardwareKeyboard && e is KeyDownEvent) {
+      setState(() => _hardwareKeyboard = true);
+      if (_typingFocus.hasFocus) _focus.requestFocus();
+      _notify('Teclado físico detectado');
+    }
     final hid = e.physicalKey.usbHidUsage;
     if (e is KeyUpEvent) {
       _keys.up(hid);
@@ -541,8 +569,8 @@ class _ViewerPageState extends State<ViewerPage>
               ),
             if (_usingTouch && _touch.trackpad && !r.isEmpty)
               Positioned(
-                left: r.left + cursor.dx * r.width - 9,
-                top: r.top + cursor.dy * r.height - 9,
+                left: r.left + cursor.dx * r.width,
+                top: r.top + cursor.dy * r.height,
                 child: const IgnorePointer(child: _Cursor()),
               ),
             Positioned.fill(
@@ -693,6 +721,31 @@ class _ViewerPageState extends State<ViewerPage>
         ),
       ],
       if (_isMobile) ...[
+        if (_hardwareMouse)
+          const Tooltip(
+            message: 'Mouse físico detectado',
+            child: Padding(
+              padding: EdgeInsets.symmetric(horizontal: 4),
+              child: Icon(Icons.mouse, size: 18, color: Colors.lightGreenAccent),
+            ),
+          ),
+        if (_hardwareKeyboard)
+          const Tooltip(
+            message: 'Teclado físico detectado',
+            child: Padding(
+              padding: EdgeInsets.symmetric(horizontal: 4),
+              child: Icon(
+                Icons.keyboard_alt_outlined,
+                size: 18,
+                color: Colors.lightGreenAccent,
+              ),
+            ),
+          ),
+        IconButton(
+          tooltip: 'Redimensionar vista',
+          onPressed: _openViewSizeSheet,
+          icon: const Icon(Icons.aspect_ratio),
+        ),
         IconButton(
           tooltip: 'Teclado',
           onPressed: _toggleKeyboard,
@@ -849,6 +902,76 @@ class _ViewerPageState extends State<ViewerPage>
       ),
     );
   }
+
+  void _openViewSizeSheet() {
+    unawaited(
+      showModalBottomSheet<void>(
+        context: context,
+        builder: (context) => StatefulBuilder(
+          builder: (context, setModalState) => SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          'Tamaño de vista (${(_zoom * 100).round()}%)',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () {
+                          _resetView();
+                          setModalState(() {});
+                        },
+                        child: const Text('Restablecer'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  SegmentedButton<ViewFitMode>(
+                    segments: [
+                      for (final m in ViewFitMode.values)
+                        ButtonSegment(value: m, label: Text(m.label)),
+                    ],
+                    selected: {_fitMode},
+                    onSelectionChanged: (s) {
+                      _setFitMode(s.first);
+                      setModalState(() {});
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      const Text('50%'),
+                      Expanded(
+                        child: Slider(
+                          value: _zoom.clamp(minViewZoom, 3.0),
+                          min: minViewZoom,
+                          max: 3.0,
+                          divisions: 25,
+                          label: '${(_zoom * 100).round()}%',
+                          onChanged: (v) {
+                            _setZoom(v);
+                            setModalState(() {});
+                          },
+                        ),
+                      ),
+                      const Text('300%'),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _Bar extends StatelessWidget {
@@ -909,18 +1032,45 @@ class _Bar extends StatelessWidget {
   );
 }
 
+/// Puntero compacto estilo escritorio (punta exacta en 0,0) para modo táctil.
 class _Cursor extends StatelessWidget {
   const _Cursor();
 
   @override
-  Widget build(BuildContext context) => Container(
-    width: 18,
-    height: 18,
-    decoration: BoxDecoration(
-      shape: BoxShape.circle,
-      color: Colors.white.withValues(alpha: 0.35),
-      border: Border.all(color: Colors.white, width: 2),
-      boxShadow: const [BoxShadow(blurRadius: 3)],
-    ),
-  );
+  Widget build(BuildContext context) =>
+      const SizedBox(width: 12, height: 17, child: CustomPaint(painter: _ArrowPainter()));
+}
+
+class _ArrowPainter extends CustomPainter {
+  const _ArrowPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final path = Path()
+      ..moveTo(0, 0)
+      ..lineTo(0, h * 0.82)
+      ..lineTo(w * 0.28, h * 0.62)
+      ..lineTo(w * 0.50, h * 0.96)
+      ..lineTo(w * 0.66, h * 0.89)
+      ..lineTo(w * 0.44, h * 0.56)
+      ..lineTo(w * 0.86, h * 0.56)
+      ..close();
+
+    canvas
+      ..drawShadow(path, Colors.black.withValues(alpha: 0.7), 1.5, false)
+      ..drawPath(path, Paint()..color = Colors.white)
+      ..drawPath(
+        path,
+        Paint()
+          ..color = Colors.black
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2
+          ..strokeJoin = StrokeJoin.round,
+      );
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }

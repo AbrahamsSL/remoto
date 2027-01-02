@@ -123,7 +123,7 @@ class TouchController {
     final center = _center, spread = _spread;
     _measure();
     if (_gesture == _Gesture.undecided) {
-      if ((_spread - _startSpread).abs() > 24) {
+      if ((_spread - _startSpread).abs() > 14) {
         _gesture = _Gesture.pinch;
       } else if ((_center - _startCenter).distance > 10) {
         _gesture = _Gesture.scroll;
